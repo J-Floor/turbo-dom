@@ -1,0 +1,106 @@
+# J-Floor: rebuild the turbo-dom-v8 158 native SDK from the reviewed, pinned sources
+# (crates/turbo-dom-v8/pins-158.json + patches) and publish its digests. Consumers (the
+# turbo-test fork, J-OS) pin the digests this workflow prints, never the upstream assets.
+# Manual only; no secrets; read-only token; every action pinned by commit SHA.
+# DRAFT, never run: the Windows job still needs the WINDOWS-BOOTSTRAP-158.md toolchain steps and
+# the macOS job the CLT patch path; the Linux x64 job follows docs used by turbo-test release CI.
+name: jfloor-v8-sdk
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: SDK variant
+        type: choice
+        options: [default, simdutf]
+        default: default
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jfloor-v8-sdk-${{ inputs.variant }}
+  cancel-in-progress: false
+
+jobs:
+  sdk:
+    name: sdk (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-14
+            target: aarch64-apple-darwin
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+    env:
+      # Never bypass the build's hash checks or select another V8.
+      V8_FROM_SOURCE: ""
+      RUSTY_V8_SKIP_DOWNLOAD: ""
+      CARGO_BUILD_JOBS: "4"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Verify the pinned source identity
+        shell: bash
+        run: |
+          python3 scripts/prepare-generated.py --download
+          git status --porcelain --untracked-files=no | tee /dev/stderr | (! grep .)
+
+      - name: Linux prerequisites (pinned clang/bindgen scripts)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          export GITHUB_ENV
+          bash crates/turbo-dom-v8/scripts/install_linux_158_prerequisites.sh
+          if [ "${{ matrix.target }}" = x86_64-unknown-linux-gnu ]; then
+            bash crates/turbo-dom-v8/scripts/install_linux_x64_bindgen_158.sh
+          fi
+
+      - name: Rust toolchain (runner's rustup, pinned by rust-toolchain files)
+        shell: bash
+        run: rustup show active-toolchain
+
+      - name: Build the SDK from source
+        shell: bash
+        run: |
+          out="$RUNNER_TEMP/sdk-out"
+          GN_ARGS=use_sysroot=false NUM_JOBS=4 \
+            bash crates/turbo-dom-v8/scripts/build_158_sdk.sh \
+            "$RUNNER_TEMP/v8-source" "$RUNNER_TEMP/v8-target" "${{ inputs.variant }}" > "$RUNNER_TEMP/sdk.env"
+          cat "$RUNNER_TEMP/sdk.env"
+
+      - name: Package and record digests
+        shell: bash
+        run: |
+          set -a; . "$RUNNER_TEMP/sdk.env"; set +a
+          mkdir -p "$RUNNER_TEMP/dist"
+          lib=$(basename "$RUSTY_V8_ARCHIVE")
+          cp "$RUSTY_V8_ARCHIVE" "$RUNNER_TEMP/dist/$lib"
+          cp "$RUSTY_V8_SRC_BINDING_PATH" "$RUNNER_TEMP/dist/src_binding.rs"
+          cd "$RUNNER_TEMP/dist"
+          if command -v sha256sum >/dev/null; then sum="sha256sum"; else sum="shasum -a 256"; fi
+          $sum "$lib" src_binding.rs | tee SHA256SUMS
+          {
+            echo "### ${{ matrix.target }} (${{ inputs.variant }})"
+            echo '```'
+            cat SHA256SUMS
+            echo "source commit: $GITHUB_SHA"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SDK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: turbo-dom-v8-158-${{ matrix.target }}-${{ inputs.variant }}
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+          retention-days: 90
