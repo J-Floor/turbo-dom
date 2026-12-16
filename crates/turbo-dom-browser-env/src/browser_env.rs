@@ -192,6 +192,8 @@ mod element_relations;
 mod file_inputs;
 #[path = "focus_group.rs"]
 mod focus_group;
+#[path = "focus_selector.rs"]
+mod focus_selector;
 pub use editing::{
     editing_user_input, editing_user_input_outcome, keyboard_delete_content, EditingInputOutcome,
     KeyboardDeleteOutcome,
@@ -4192,7 +4194,8 @@ fn transform_mask(selector: &str) -> u8 {
         | u8::from(html_dialog::applies(selector)) << 1
         | u8::from(interest_invokers::applies(selector)) << 2
         | u8::from(form_pseudo::applies(selector)) << 3
-        | u8::from(view_transitions::applies(selector)) << 4;
+        | u8::from(view_transitions::applies(selector)) << 4
+        | u8::from(focus_selector::applies(selector)) << 5;
     TRANSFORM_MASKS.with(|masks| {
         let mut masks = masks.borrow_mut();
         if masks.len() >= 4096 {
@@ -4291,7 +4294,7 @@ fn rewrite_pseudo_selector_stages(
     let mask = transform_mask(scalar);
     let mut transformed = scalar.to_owned();
     let mut rewritten = false;
-    for bit in 0..5u8 {
+    for bit in 0..6u8 {
         if !rewritten && mask & (1 << bit) == 0 {
             continue;
         }
@@ -4302,7 +4305,8 @@ fn rewrite_pseudo_selector_stages(
             2 => interest_invokers::selector(scope, node, &transformed, reported_error)?,
             3 if strict => form_pseudo::selector_strict(scope, node, &transformed)?,
             3 => form_pseudo::selector(scope, node, &transformed, subject_local)?,
-            _ => view_transitions::selector(scope, node, &transformed)?,
+            4 => view_transitions::selector(scope, node, &transformed)?,
+            _ => focus_selector::selector(node, &transformed),
         };
         receipt.check()?;
         if next != transformed {

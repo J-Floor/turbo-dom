@@ -537,7 +537,9 @@
   var monospaceInputTypes = { __proto__: null, 'date': 1, 'time': 1, 'datetime-local': 1, 'month': 1, 'week': 1 };
   var buttonInputTypes = { __proto__: null, 'button': 1, 'submit': 1, 'reset': 1 };
   function formControlUserAgent(el, tag){
-    if (tag === 'BUTTON') return { 'font': '13.3333px Arial', 'margin': '0px', 'padding': '1px 6px', 'border-width': '2px', 'vertical-align': 'baseline', 'background-color': 'rgb(239, 239, 239)' };
+    if (tag === 'BUTTON') return computedStyleJsdom
+      ? { 'font': '13.3333px Arial', 'margin': '0px', 'padding': '1px 6px', 'vertical-align': 'baseline' }
+      : { 'font': '13.3333px Arial', 'margin': '0px', 'padding': '1px 6px', 'border-width': '2px', 'vertical-align': 'baseline', 'background-color': 'rgb(239, 239, 239)' };
     if (tag === 'TEXTAREA') return { 'font': '13.3333px monospace' };
     if (tag === 'SELECT') return { 'font': '13.3333px Arial' };
     if (tag === 'OPTGROUP') return { 'font-weight': 'bolder' };
@@ -545,7 +547,7 @@
     if (tag !== 'INPUT') return null;
     var type = ''; try { type = cssApply(cssFontLower, String(cssApply(computedStyleNativeGetAttribute, el, ['type']) || ''), []); } catch(e){}
     var ua = { 'font': '13.3333px ' + (monospaceInputTypes[type] ? 'monospace' : 'Arial') };
-    if (buttonInputTypes[type]) ua['background-color'] = 'rgb(239, 239, 239)';
+    if (buttonInputTypes[type] && !computedStyleJsdom) ua['background-color'] = 'rgb(239, 239, 239)';
     return ua;
   }
   // html.css font sizes / weights of headings and b / strong (turbo-dom#305).
