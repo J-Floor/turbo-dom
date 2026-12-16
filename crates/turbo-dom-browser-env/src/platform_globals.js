@@ -604,5 +604,5 @@
     return out;
   }, 0);
   tag(TD, 'TextDecoder');
-  iface(TextDecoderImpl, 'TextDecoder', 0);
+  if (typeof g.__ttTextDecode !== 'function') iface(TextDecoderImpl, 'TextDecoder', 0);
 })();
