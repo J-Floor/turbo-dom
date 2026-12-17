@@ -56,9 +56,9 @@ jobs:
             gn_args: use_sysroot=false
             jobs: "4"
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: macos-26
             gn_args: ""
-            jobs: "2"
+            jobs: "3"
           - target: x86_64-pc-windows-msvc
             os: windows-2022
             gn_args: ""
@@ -161,9 +161,11 @@ jobs:
           Write-Host "Using Visual Studio at: $vsPath"
           $devCmd = Join-Path $vsPath "Common7\Tools\VsDevCmd.bat"
           $envOut = cmd.exe /c "`"$devCmd`" -arch=amd64 -host_arch=amd64 >nul && set"
+          $vcTools = ""
           foreach ($line in $envOut) {
             if ($line -match '^([^=]+)=(.*)$') {
               $k = $matches[1]; $v = $matches[2]
+              if ($k -eq 'VCToolsInstallDir') { $vcTools = $v }
               if ($k -in @('INCLUDE','LIB','LIBPATH','WindowsSdkDir','WindowsSDKVersion','UniversalCRTSdkDir','UCRTVersion','VCToolsInstallDir','VCINSTALLDIR','VisualStudioVersion')) {
                 "$k=$v" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
               }
@@ -174,6 +176,11 @@ jobs:
               }
             }
           }
+          $msvcBin = Join-Path $vcTools "bin\Hostx64\x64"
+          $msvcLink = Join-Path $msvcBin "link.exe"
+          if (-not (Test-Path $msvcLink)) { throw "MSVC link.exe not found at $msvcLink" }
+          "MSVC_BIN_DIR=$msvcBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLink" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           python --version
 
       - name: Build the SDK from pinned reviewed sources
@@ -184,6 +191,9 @@ jobs:
           # (build.rs uses var_os(...).is_some(), so these MUST be unset, not empty).
           unset V8_FROM_SOURCE RUSTY_V8_SKIP_DOWNLOAD DOCS_RS DENO_TRYBUILD
           export RUSTUP_TOOLCHAIN="$RUST_TOOLCHAIN"
+          if [ -n "${MSVC_BIN_DIR:-}" ] && command -v cygpath >/dev/null 2>&1; then
+            export PATH="$(cygpath -u "$MSVC_BIN_DIR"):$PATH"
+          fi
           TEMP_ROOT="$RUNNER_TEMP"
           if command -v cygpath >/dev/null 2>&1; then TEMP_ROOT=$(cygpath -m "$RUNNER_TEMP"); fi
           GN_ARGS="${{ matrix.gn_args }}" NUM_JOBS="${{ matrix.jobs }}" \
