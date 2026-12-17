@@ -17,6 +17,11 @@ on:
         type: choice
         options: [default, simdutf, both]
         default: default
+      targets:
+        description: Comma-separated target triples to build, or 'all'
+        type: string
+        required: false
+        default: "all"
       release_tag:
         description: Optional tag name to publish a GitHub Release (empty = artifact upload only)
         type: string
@@ -24,7 +29,7 @@ on:
         default: ""
 
 concurrency:
-  group: jfloor-v8-sdk-${{ github.ref_name }}-${{ inputs.variant || 'both' }}
+  group: jfloor-v8-sdk-${{ github.ref_name }}-${{ inputs.variant || 'both' }}-${{ inputs.targets || 'all' }}
   cancel-in-progress: false
 
 env:
@@ -40,11 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - x86_64-unknown-linux-gnu
-          - aarch64-unknown-linux-gnu
-          - aarch64-apple-darwin
-          - x86_64-pc-windows-msvc
+        target: ${{ fromJSON(inputs.targets == 'x86_64-pc-windows-msvc' && '["x86_64-pc-windows-msvc"]' || (inputs.targets == 'aarch64-apple-darwin' && '["aarch64-apple-darwin"]' || (inputs.targets == 'x86_64-unknown-linux-gnu' && '["x86_64-unknown-linux-gnu"]' || (inputs.targets == 'aarch64-unknown-linux-gnu' && '["aarch64-unknown-linux-gnu"]' || '["x86_64-unknown-linux-gnu","aarch64-unknown-linux-gnu","aarch64-apple-darwin","x86_64-pc-windows-msvc"]')))) }}
         variant: ${{ fromJSON(github.event_name == 'push' && '["default","simdutf"]' || (inputs.variant == 'both' && '["default","simdutf"]' || format('["{0}"]', inputs.variant || 'default'))) }}
         include:
           - target: x86_64-unknown-linux-gnu
@@ -60,7 +61,7 @@ jobs:
             gn_args: ""
             jobs: "3"
           - target: x86_64-pc-windows-msvc
-            os: windows-2022
+            os: windows-2025
             gn_args: ""
             jobs: "4"
     env:
@@ -159,27 +160,15 @@ jobs:
           $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vsPath) { throw "Visual Studio C++ x64 build tools not found" }
           Write-Host "Using Visual Studio at: $vsPath"
-          $devCmd = Join-Path $vsPath "Common7\Tools\VsDevCmd.bat"
-          $envOut = cmd.exe /c "`"$devCmd`" -arch=amd64 -host_arch=amd64 >nul && set"
-          $vcTools = ""
-          foreach ($line in $envOut) {
-            if ($line -match '^([^=]+)=(.*)$') {
-              $k = $matches[1]; $v = $matches[2]
-              if ($k -eq 'VCToolsInstallDir') { $vcTools = $v }
-              if ($k -in @('INCLUDE','LIB','LIBPATH','WindowsSdkDir','WindowsSDKVersion','UniversalCRTSdkDir','UCRTVersion','VCToolsInstallDir','VCINSTALLDIR','VisualStudioVersion')) {
-                "$k=$v" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-              }
-              if ($k -eq 'Path') {
-                foreach ($p in ($v -split ';')) {
-                  if ($p) { $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
-                }
-              }
-            }
-          }
-          $msvcBin = Join-Path $vcTools "bin\Hostx64\x64"
+          $msvcRoot = Join-Path $vsPath "VC\Tools\MSVC"
+          $latestVer = Get-ChildItem $msvcRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $latestVer) { throw "No MSVC version found under $msvcRoot" }
+          $msvcBin = Join-Path $latestVer.FullName "bin\Hostx64\x64"
           $msvcLink = Join-Path $msvcBin "link.exe"
           if (-not (Test-Path $msvcLink)) { throw "MSVC link.exe not found at $msvcLink" }
-          "MSVC_BIN_DIR=$msvcBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Using MSVC linker: $msvcLink"
+          # Only pin Cargo's linker so Git Bash /usr/bin/link.exe does not shadow MSVC link.exe,
+          # while leaving INCLUDE/LIB clean so Chromium setup_toolchain.py can invoke vcvarsall.bat.
           "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLink" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           python --version
 
