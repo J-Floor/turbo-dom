@@ -1,30 +1,42 @@
 # J-Floor: rebuild the turbo-dom-v8 158 native SDK from the reviewed, pinned sources
-# (crates/turbo-dom-v8/pins-158.json + patches) and publish its digests. Consumers (the
-# turbo-test fork, J-OS) pin the digests this workflow prints, never unverified upstream assets.
-# Manual only; no secrets; read-only token; every action pinned by commit SHA.
+# (crates/turbo-dom-v8/pins-158.json + patches), verify digests & policy, and publish
+# permanent .tar.gz bundles + SHA256SUMS + provenance attestations on GitHub Releases.
+# Consumers (J-Floor/turbo-test, J-OS) pin the published SHA-256 digests, never unverified
+# upstream assets. Every action is pinned by 40-char commit SHA.
 name: jfloor-v8-sdk
 
+permissions: {}
+
 on:
+  push:
+    tags: ["jos-v8-*"]
   workflow_dispatch:
     inputs:
       variant:
-        description: SDK variant
+        description: SDK variant(s) to build
         type: choice
-        options: [default, simdutf]
+        options: [default, simdutf, both]
         default: default
-
-permissions:
-  contents: read
+      release_tag:
+        description: Optional tag name to publish a GitHub Release (empty = artifact upload only)
+        type: string
+        required: false
+        default: ""
 
 concurrency:
-  group: jfloor-v8-sdk-${{ inputs.variant }}
+  group: jfloor-v8-sdk-${{ github.ref_name }}-${{ inputs.variant || 'both' }}
   cancel-in-progress: false
+
+env:
+  RUST_TOOLCHAIN: "1.100.1"
 
 jobs:
   sdk:
-    name: sdk (${{ matrix.target }})
+    name: sdk (${{ matrix.target }}, ${{ matrix.variant }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 360
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -37,14 +49,15 @@ jobs:
             target: aarch64-unknown-linux-gnu
             gn_args: use_sysroot=false
             jobs: "4"
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             gn_args: ""
-            jobs: "4"
+            jobs: "2"
           - os: windows-2022
             target: x86_64-pc-windows-msvc
             gn_args: ""
             jobs: "4"
+        variant: ${{ fromJSON(github.event_name == 'push' && '["default","simdutf"]' || (inputs.variant == 'both' && '["default","simdutf"]' || format('["{0}"]', inputs.variant || 'default'))) }}
     env:
       CARGO_BUILD_JOBS: ${{ matrix.jobs }}
     steps:
@@ -59,10 +72,20 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+
       - name: Verify the pinned source identity
         shell: bash
         run: |
-          python3 scripts/prepare-generated.py --download 2>/dev/null || python scripts/prepare-generated.py --download
+          set -euo pipefail
+          PY=$(command -v python3 || command -v python)
+          "$PY" scripts/prepare-generated.py --download
           git status --porcelain --untracked-files=no | tee /dev/stderr | (! grep .)
 
       - name: Free Linux x64 disk space
@@ -75,20 +98,45 @@ jobs:
           sudo docker image prune --all --force > /dev/null 2>&1 || true
           df -h /
 
-      - name: Linux prerequisites (pkg-config/glib2, plus verified LLVM 24 + bindgen-cli on ARM64)
+      - name: Linux prerequisites (pkg-config/glib2, Clang >= 21 libclang for bindgen on x64 and ARM64)
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          set -euo pipefail
           export GITHUB_ENV
           bash crates/turbo-dom-v8/scripts/install_linux_158_prerequisites.sh
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ]; then
+            sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+            key=$(mktemp)
+            trap 'rm -f "$key"' EXIT
+            curl -fLsS https://apt.llvm.org/llvm-snapshot.gpg.key -o "$key"
+            fingerprint=$(gpg --show-keys --with-colons "$key" | awk -F: '$1 == "fpr" { print $10; exit }')
+            test "$fingerprint" = 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
+            gpg --dearmor < "$key" | sudo tee /usr/share/keyrings/turbo-v8-llvm.gpg >/dev/null
+            printf '%s\n' 'deb [signed-by=/usr/share/keyrings/turbo-v8-llvm.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-21 main' | sudo tee /etc/apt/sources.list.d/turbo-v8-llvm.list >/dev/null
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-21 libclang-21-dev
+            echo "LIBCLANG_PATH=/usr/lib/llvm-21/lib" >> "$GITHUB_ENV"
+            echo "RUSTY_V8_BINDGEN_RESOURCE_DIR=$(/usr/lib/llvm-21/bin/clang -print-resource-dir)" >> "$GITHUB_ENV"
+          fi
 
-      - name: macOS toolchain verification (Xcode / CLT SDK)
+      - name: macOS toolchain verification (Xcode SDK + Clang >= 21 libclang for bindgen)
         if: runner.os == 'macOS'
         shell: bash
         run: |
+          set -euo pipefail
           xcode-select -p
           xcrun --show-sdk-path
           python3 --version
+          # Ensure bindgen has libclang >= 21.1 for V8 C++20 headers.
+          if [ -d /opt/homebrew/opt/llvm/lib ] && /opt/homebrew/opt/llvm/bin/clang --version | head -n 1 | grep -Eq 'version (2[1-9]|[3-9][0-9])\.'; then
+            echo "LIBCLANG_PATH=/opt/homebrew/opt/llvm/lib" >> "$GITHUB_ENV"
+          else
+            brew install llvm
+            llvm_prefix="$(brew --prefix llvm)"
+            test -d "$llvm_prefix/lib"
+            echo "LIBCLANG_PATH=$llvm_prefix/lib" >> "$GITHUB_ENV"
+          fi
 
       - name: Windows toolchain verification (MSVC + Python)
         if: runner.os == 'Windows'
@@ -115,55 +163,180 @@ jobs:
           }
           python --version
 
-      - name: Rust toolchain (runner's rustup, pinned by rust-toolchain files)
-        shell: bash
-        run: rustup show active-toolchain
-
       - name: Build the SDK from pinned reviewed sources
         shell: bash
         run: |
           set -euo pipefail
           # Never bypass hash checks or select another V8 outside build_158_sdk.sh
-          # (note: build.rs uses var_os(...).is_some(), so these MUST be unset, not empty).
+          # (build.rs uses var_os(...).is_some(), so these MUST be unset, not empty).
           unset V8_FROM_SOURCE RUSTY_V8_SKIP_DOWNLOAD DOCS_RS DENO_TRYBUILD
+          export RUSTUP_TOOLCHAIN="$RUST_TOOLCHAIN"
           GN_ARGS="${{ matrix.gn_args }}" NUM_JOBS="${{ matrix.jobs }}" \
             bash crates/turbo-dom-v8/scripts/build_158_sdk.sh \
-            "$RUNNER_TEMP/v8-source" "$RUNNER_TEMP/v8-target" "${{ inputs.variant }}" > "$RUNNER_TEMP/sdk.env"
+            "$RUNNER_TEMP/v8-source" "$RUNNER_TEMP/v8-target" "${{ matrix.variant }}" > "$RUNNER_TEMP/sdk.env"
           cat "$RUNNER_TEMP/sdk.env"
 
       - name: Verify SDK hash policy and timezone regression (Unix)
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && matrix.variant == 'default'
         shell: bash
         run: |
           set -euo pipefail
           unset V8_FROM_SOURCE RUSTY_V8_SKIP_DOWNLOAD DOCS_RS DENO_TRYBUILD
+          export CARGO_TOOLCHAIN="$RUST_TOOLCHAIN"
           set -a; . "$RUNNER_TEMP/sdk.env"; set +a
           bash crates/turbo-dom-v8/scripts/test_158_sdk_policy.sh "$RUNNER_TEMP/v8-target/release/gn_out"
 
-      - name: Package and record digests
+      - name: Package canonical .tar.gz SDK bundle and record digests
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VARIANT: ${{ matrix.variant }}
         run: |
           set -euo pipefail
           set -a; . "$RUNNER_TEMP/sdk.env"; set +a
+          PY=$(command -v python3 || command -v python)
           mkdir -p "$RUNNER_TEMP/dist"
-          lib=$(basename "$RUSTY_V8_ARCHIVE")
-          cp "$RUSTY_V8_ARCHIVE" "$RUNNER_TEMP/dist/$lib"
-          cp "$RUSTY_V8_SRC_BINDING_PATH" "$RUNNER_TEMP/dist/src_binding.rs"
-          cd "$RUNNER_TEMP/dist"
-          if command -v sha256sum >/dev/null; then sum="sha256sum"; else sum="shasum -a 256"; fi
-          $sum "$lib" src_binding.rs | tee SHA256SUMS
+          "$PY" - <<'PY'
+          import hashlib, json, os, shutil, tarfile
+          from pathlib import Path
+
+          pins = json.loads(Path("crates/turbo-dom-v8/pins-158.json").read_text())
+          identity = {k: pins[k] for k in ("package", "version", "source", "v8", "patches", "generated")}
+          target = os.environ["TARGET"]
+          variant = os.environ["VARIANT"]
+          archive_path = Path(os.environ["RUSTY_V8_ARCHIVE"])
+          binding_path = Path(os.environ["RUSTY_V8_SRC_BINDING_PATH"])
+          archive_sha = os.environ["RUSTY_V8_ARCHIVE_SHA256"]
+          binding_sha = os.environ["RUSTY_V8_SRC_BINDING_SHA256"]
+          archive_name = "rusty_v8.lib" if target.endswith("windows-msvc") else "librusty_v8.a"
+
+          stage = Path(os.environ["RUNNER_TEMP"]) / "sdk-stage"
+          stage.mkdir(parents=True, exist_ok=True)
+          shutil.copyfile(archive_path, stage / archive_name)
+          shutil.copyfile(binding_path, stage / "src_binding.rs")
+          sdk_meta = {
+              "schema": 1,
+              "identity": identity,
+              "target": target,
+              "variant": variant,
+              "archive": archive_name,
+              "binding": "src_binding.rs",
+              "archiveSha256": archive_sha,
+              "bindingSha256": binding_sha,
+          }
+          (stage / "sdk.json").write_text(json.dumps(sdk_meta, indent=2) + "\n")
+
+          asset = f"turbo-dom-v8-{pins['version']}-{target}-{variant}.tar.gz"
+          dist = Path(os.environ["RUNNER_TEMP"]) / "dist"
+          tar_path = dist / asset
+
+          def normalize(ti):
+              ti.uid = ti.gid = 0
+              ti.uname = ti.gname = ""
+              ti.mtime = 0
+              ti.mode = 0o644
+              return ti
+
+          with tarfile.open(tar_path, "w:gz", compresslevel=6, mtime=0) as tf:
+              for name in sorted(("sdk.json", "src_binding.rs", archive_name)):
+                  tf.add(stage / name, arcname=name, filter=normalize)
+
+          tar_sha = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+          record = {
+              "target": target,
+              "variant": variant,
+              "asset": asset,
+              "bytes": tar_path.stat().st_size,
+              "sha256": tar_sha,
+              "archive": archive_name,
+              "archiveSha256": archive_sha,
+              "bindingSha256": binding_sha,
+          }
+          (dist / f"record-{target}-{variant}.json").write_text(json.dumps(record, indent=2) + "\n")
+          print(json.dumps(record, indent=2))
+          PY
           {
-            echo "### ${{ matrix.target }} (${{ inputs.variant }})"
-            echo '```'
-            cat SHA256SUMS
-            echo "source commit: $GITHUB_SHA"
+            echo "### ${{ matrix.target }} (${{ matrix.variant }})"
+            echo '```json'
+            cat "$RUNNER_TEMP/dist/record-${{ matrix.target }}-${{ matrix.variant }}.json"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload SDK
+      - name: Upload SDK bundle artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: turbo-dom-v8-158-${{ matrix.target }}-${{ inputs.variant }}
+          name: turbo-dom-v8-158-${{ matrix.target }}-${{ matrix.variant }}
           path: ${{ runner.temp }}/dist
           if-no-files-found: error
           retention-days: 90
+
+  release:
+    needs: sdk
+    if: startsWith(github.ref, 'refs/tags/jos-v8-') || inputs.release_tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: turbo-dom-v8-158-*
+          merge-multiple: true
+          path: dist
+
+      - name: Assemble SHA256SUMS and sdk-release-158.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, json
+          from pathlib import Path
+
+          pins = json.loads(Path("crates/turbo-dom-v8/pins-158.json").read_text())
+          identity = {k: pins[k] for k in ("package", "version", "source", "v8", "patches", "generated")}
+          assets = []
+          for p in sorted(glob.glob("dist/record-*.json")):
+              assets.append(json.loads(Path(p).read_text()))
+              Path(p).unlink()
+          manifest = {
+              "schema": 1,
+              "sourceIdentity": identity,
+              "assets": assets,
+          }
+          Path("dist/sdk-release-158.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          PY
+          (cd dist && sha256sum turbo-dom-v8-*.tar.gz sdk-release-158.json | tee SHA256SUMS)
+          cat dist/sdk-release-158.json
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/turbo-dom-v8-*.tar.gz
+            dist/sdk-release-158.json
+            dist/SHA256SUMS
+
+      - name: Create permanent GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/jos-v8-') && github.ref_name || inputs.release_tag }}
+          SHA: ${{ github.sha }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/jos-v8-') }}
+        run: |
+          set -euo pipefail
+          extra=()
+          if [ "$IS_TAG" = "true" ]; then
+            extra+=(--verify-tag)
+          else
+            extra+=(--target "$SHA")
+          fi
+          gh release create "$TAG" dist/* \
+            "${extra[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$TAG" \
+            --notes "J-Floor rebuilt turbo-dom-v8 158.0.0 SDK bundles from reviewed source \`$SHA\` (pins-158.json). Verify digests with SHA256SUMS and sdk-release-158.json."

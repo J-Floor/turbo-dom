@@ -4184,8 +4184,8 @@ thread_local! {
 }
 
 /// Which state-dependent selector transforms can change (or reject) `selector`: bit 0
-/// popover, 1 dialog, 2 interest, 3 form state, 4 view transition. A property of the text,
-/// kept per selector (the map is dropped past 4096 entries).
+/// popover, 1 dialog, 2 interest, 3 form state, 4 view transition, 5 focus. A property of
+/// the text, kept per selector (the map is dropped past 4096 entries).
 fn transform_mask(selector: &str) -> u8 {
     if let Some(mask) = TRANSFORM_MASKS.with(|masks| masks.borrow().get(selector).copied()) {
         return mask;
@@ -4920,7 +4920,15 @@ thread_local! {
     static ACTIVE: RefCell<Option<Handle>> = const { RefCell::new(None) };
     static FOCUS_SEQUENCE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
+fn set_active(next: Option<Handle>) -> Option<Handle> {
+    let previous = ACTIVE.with(|active| active.replace(next));
+    if previous != next {
+        bump_style_state();
+    }
+    previous
+}
 fn focus_changed() -> u64 {
+    bump_style_state();
     FOCUS_SEQUENCE.with(|sequence| {
         let next = sequence.get().wrapping_add(1);
         sequence.set(next);
@@ -5025,7 +5033,7 @@ fn focus_removal_start<'s>(
     let active = focus_removal_target(root, include_root)?;
     // Pin the wrapper through both events even if the first listener detaches/collects it.
     let node = wrap(scope, active);
-    ACTIVE.with(|value| *value.borrow_mut() = None);
+    set_active(None);
     if new_sequence {
         focus_changed();
     }
@@ -5061,7 +5069,7 @@ fn retire_frame_focus(scope: &mut v8::PinScope, document: v8::Local<v8::Object>)
         if !visited.insert(dom_id_of(scope, document)) {
             return;
         }
-        current = ACTIVE.with(|value| value.replace(None)).and_then(|handle| {
+        current = set_active(None).and_then(|handle| {
             let node = wrap(scope, handle);
             document_stream::focus_child_document(scope, node)
         });
@@ -5091,7 +5099,7 @@ fn focus_child_blur(scope: &mut v8::PinScope, frame: v8::Local<v8::Object>) -> b
             continue;
         }
         let sequence = FOCUS_SEQUENCE.with(std::cell::Cell::get);
-        ACTIVE.with(|value| *value.borrow_mut() = None);
+        set_active(None);
         if let Some(node) = active {
             focus_event(scope, node, "blur", None);
             focus_event(scope, node, "focusout", None);
@@ -5100,7 +5108,7 @@ fn focus_child_blur(scope: &mut v8::PinScope, frame: v8::Local<v8::Object>) -> b
             for (document, frame) in ancestors {
                 let _owner = DomScope::for_object(scope, document);
                 if ACTIVE.with(|value| *value.borrow()) == handle_of(scope, frame) {
-                    ACTIVE.with(|value| *value.borrow_mut() = None);
+                    set_active(None);
                 }
             }
         }
@@ -5135,7 +5143,7 @@ fn focus_frame_chain(scope: &mut v8::PinScope) -> bool {
             return false;
         };
         let sequence = FOCUS_SEQUENCE.with(std::cell::Cell::get);
-        let previous = ACTIVE.with(|value| value.replace(None));
+        let previous = set_active(None);
         if let Some(previous) = previous.filter(|&node| node != handle) {
             let node = wrap(scope, previous);
             if !focus_child_blur(scope, node) {
@@ -5161,7 +5169,7 @@ fn focus_frame_chain(scope: &mut v8::PinScope) -> bool {
         else {
             return false;
         };
-        ACTIVE.with(|value| *value.borrow_mut() = Some(handle));
+        set_active(Some(handle));
         document = wrap(
             scope,
             with_tree(|tree| tree.root()).expect("installed parent"),
@@ -5208,12 +5216,12 @@ fn el_focus<'s>(
     let previous_frame = previous
         .is_some_and(|previous| document_stream::focus_child_document(scope, previous).is_some());
     if !previous_frame {
-        ACTIVE.with(|a| *a.borrow_mut() = None);
+        set_active(None);
     }
     let sequence = focus_changed();
     let previous = previous.filter(|&previous| !focus_child_blur(scope, previous));
     if previous_frame && FOCUS_SEQUENCE.with(std::cell::Cell::get) == sequence {
-        ACTIVE.with(|a| *a.borrow_mut() = None);
+        set_active(None);
     }
     if let Some(p) = previous {
         focus_event(scope, p, "blur", Some(node));
@@ -5243,7 +5251,7 @@ fn el_focus<'s>(
         else {
             return;
         };
-        ACTIVE.with(|value| *value.borrow_mut() = Some(handle));
+        set_active(Some(handle));
         focus_event(scope, node, "focus", previous);
         if FOCUS_SEQUENCE.with(std::cell::Cell::get) == sequence {
             focus_event(scope, node, "focusin", previous);
@@ -5263,7 +5271,7 @@ fn el_blur<'s>(
     if ACTIVE.with(|a| *a.borrow()) != Some(h) {
         return;
     }
-    ACTIVE.with(|a| *a.borrow_mut() = None);
+    set_active(None);
     focus_changed();
     focus_event(scope, args.this(), "blur", None);
     focus_event(scope, args.this(), "focusout", None);
@@ -5283,7 +5291,7 @@ fn get_active_element(
     let active = ACTIVE.with(|a| *a.borrow());
     let active = active.filter(|&h| with_tree(|t| is_connected(t, h)).unwrap_or(false));
     if active.is_none() {
-        ACTIVE.with(|a| *a.borrow_mut() = None);
+        set_active(None);
     }
     // Focus inside shadow trees is retargeted to the document-level host.
     let active = active.and_then(|h| with_tree(|t| shadow_html::retarget(t, h, t.root())));
