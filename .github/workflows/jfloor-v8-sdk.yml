@@ -45,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(inputs.targets == 'x86_64-pc-windows-msvc' && '[{"target":"x86_64-pc-windows-msvc","os":"windows-2025","gn_args":"","jobs":"4"}]' || (inputs.targets == 'aarch64-apple-darwin' && '[{"target":"aarch64-apple-darwin","os":"macos-26","gn_args":"","jobs":"3"}]' || (inputs.targets == 'x86_64-unknown-linux-gnu' && '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04","gn_args":"use_sysroot=false","jobs":"4"}]' || (inputs.targets == 'aarch64-unknown-linux-gnu' && '[{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24.04-arm","gn_args":"use_sysroot=false","jobs":"4"}]' || '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04","gn_args":"use_sysroot=false","jobs":"4"},{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24.04-arm","gn_args":"use_sysroot=false","jobs":"4"},{"target":"aarch64-apple-darwin","os":"macos-26","gn_args":"","jobs":"3"},{"target":"x86_64-pc-windows-msvc","os":"windows-2025","gn_args":"","jobs":"4"}]')))) }}
+        platform: ${{ fromJSON(inputs.targets == 'linux-win' && '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04","gn_args":"use_sysroot=false","jobs":"4"},{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24.04-arm","gn_args":"use_sysroot=false","jobs":"4"},{"target":"x86_64-pc-windows-msvc","os":"windows-2025","gn_args":"","jobs":"4"}]' || (inputs.targets == 'x86_64-pc-windows-msvc' && '[{"target":"x86_64-pc-windows-msvc","os":"windows-2025","gn_args":"","jobs":"4"}]' || (inputs.targets == 'aarch64-apple-darwin' && '[{"target":"aarch64-apple-darwin","os":"macos-26","gn_args":"","jobs":"3"}]' || (inputs.targets == 'x86_64-unknown-linux-gnu' && '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04","gn_args":"use_sysroot=false","jobs":"4"}]' || (inputs.targets == 'aarch64-unknown-linux-gnu' && '[{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24.04-arm","gn_args":"use_sysroot=false","jobs":"4"}]' || '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04","gn_args":"use_sysroot=false","jobs":"4"},{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24.04-arm","gn_args":"use_sysroot=false","jobs":"4"},{"target":"aarch64-apple-darwin","os":"macos-26","gn_args":"","jobs":"3"},{"target":"x86_64-pc-windows-msvc","os":"windows-2025","gn_args":"","jobs":"4"}]'))))) }}
         variant: ${{ fromJSON(github.event_name == 'push' && '["default","simdutf"]' || (inputs.variant == 'both' && '["default","simdutf"]' || format('["{0}"]', inputs.variant || 'default'))) }}
     env:
       CARGO_BUILD_JOBS: ${{ matrix.platform.jobs }}
@@ -181,7 +181,7 @@ jobs:
           unset V8_FROM_SOURCE RUSTY_V8_SKIP_DOWNLOAD DOCS_RS DENO_TRYBUILD
           export CARGO_TOOLCHAIN="$RUST_TOOLCHAIN"
           set -a; . "$RUNNER_TEMP/sdk.env"; set +a
-          bash crates/turbo-dom-v8/scripts/test_158_sdk_policy.sh "$RUNNER_TEMP/v8-target/release/gn_out"
+          bash crates/turbo-dom-v8/scripts/test_158_sdk_policy.sh "$(dirname "$RUSTY_V8_SRC_BINDING_PATH")"
 
       - name: Package canonical .tar.gz SDK bundle and record digests
         shell: bash
