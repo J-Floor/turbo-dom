@@ -204,7 +204,7 @@ jobs:
           PY=$(command -v python3 || command -v python)
           mkdir -p "$RUNNER_TEMP/dist"
           "$PY" - <<'PY'
-          import hashlib, json, os, shutil, tarfile
+          import gzip, hashlib, json, os, shutil, tarfile
           from pathlib import Path
 
           pins = json.loads(Path("crates/turbo-dom-v8/pins-158.json").read_text())
@@ -244,9 +244,11 @@ jobs:
               ti.mode = 0o644
               return ti
 
-          with tarfile.open(tar_path, "w:gz", compresslevel=6, mtime=0) as tf:
-              for name in sorted(("sdk.json", "src_binding.rs", archive_name)):
-                  tf.add(stage / name, arcname=name, filter=normalize)
+          with tar_path.open("wb") as raw_out:
+              with gzip.GzipFile(filename="", mode="wb", compresslevel=6, mtime=0, fileobj=raw_out) as gz:
+                  with tarfile.open(fileobj=gz, mode="w") as tf:
+                      for name in sorted(("sdk.json", "src_binding.rs", archive_name)):
+                          tf.add(stage / name, arcname=name, filter=normalize)
 
           tar_sha = hashlib.sha256(tar_path.read_bytes()).hexdigest()
           record = {
