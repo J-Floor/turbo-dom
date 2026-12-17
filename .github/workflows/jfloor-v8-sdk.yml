@@ -1,9 +1,7 @@
 # J-Floor: rebuild the turbo-dom-v8 158 native SDK from the reviewed, pinned sources
 # (crates/turbo-dom-v8/pins-158.json + patches) and publish its digests. Consumers (the
-# turbo-test fork, J-OS) pin the digests this workflow prints, never the upstream assets.
+# turbo-test fork, J-OS) pin the digests this workflow prints, never unverified upstream assets.
 # Manual only; no secrets; read-only token; every action pinned by commit SHA.
-# DRAFT, never run: the Windows job still needs the WINDOWS-BOOTSTRAP-158.md toolchain steps and
-# the macOS job the CLT patch path; the Linux x64 job follows docs used by turbo-test release CI.
 name: jfloor-v8-sdk
 
 on:
@@ -33,54 +31,119 @@ jobs:
         include:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-          - os: ubuntu-22.04-arm
+            gn_args: use_sysroot=false
+            jobs: "4"
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            gn_args: use_sysroot=false
+            jobs: "4"
           - os: macos-14
             target: aarch64-apple-darwin
+            gn_args: ""
+            jobs: "4"
           - os: windows-2022
             target: x86_64-pc-windows-msvc
+            gn_args: ""
+            jobs: "4"
     env:
-      # Never bypass the build's hash checks or select another V8.
-      V8_FROM_SOURCE: ""
-      RUSTY_V8_SKIP_DOWNLOAD: ""
-      CARGO_BUILD_JOBS: "4"
+      CARGO_BUILD_JOBS: ${{ matrix.jobs }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Configure exact line endings and symlinks on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.symlinks true
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Verify the pinned source identity
         shell: bash
         run: |
-          python3 scripts/prepare-generated.py --download
+          python3 scripts/prepare-generated.py --download 2>/dev/null || python scripts/prepare-generated.py --download
           git status --porcelain --untracked-files=no | tee /dev/stderr | (! grep .)
 
-      - name: Linux prerequisites (pinned clang/bindgen scripts)
+      - name: Free Linux x64 disk space
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/share/swift
+          sudo docker image prune --all --force > /dev/null 2>&1 || true
+          df -h /
+
+      - name: Linux prerequisites (pkg-config/glib2, plus verified LLVM 24 + bindgen-cli on ARM64)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           export GITHUB_ENV
           bash crates/turbo-dom-v8/scripts/install_linux_158_prerequisites.sh
-          if [ "${{ matrix.target }}" = x86_64-unknown-linux-gnu ]; then
-            bash crates/turbo-dom-v8/scripts/install_linux_x64_bindgen_158.sh
-          fi
+
+      - name: macOS toolchain verification (Xcode / CLT SDK)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          xcode-select -p
+          xcrun --show-sdk-path
+          python3 --version
+
+      - name: Windows toolchain verification (MSVC + Python)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio C++ x64 build tools not found" }
+          Write-Host "Using Visual Studio at: $vsPath"
+          $devCmd = Join-Path $vsPath "Common7\Tools\VsDevCmd.bat"
+          $envOut = cmd.exe /c "`"$devCmd`" -arch=amd64 -host_arch=amd64 >nul && set"
+          foreach ($line in $envOut) {
+            if ($line -match '^([^=]+)=(.*)$') {
+              $k = $matches[1]; $v = $matches[2]
+              if ($k -in @('INCLUDE','LIB','LIBPATH','WindowsSdkDir','WindowsSDKVersion','UniversalCRTSdkDir','UCRTVersion','VCToolsInstallDir','VCINSTALLDIR','VisualStudioVersion')) {
+                "$k=$v" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+              }
+              if ($k -eq 'Path') {
+                foreach ($p in ($v -split ';')) {
+                  if ($p) { $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
+                }
+              }
+            }
+          }
+          python --version
 
       - name: Rust toolchain (runner's rustup, pinned by rust-toolchain files)
         shell: bash
         run: rustup show active-toolchain
 
-      - name: Build the SDK from source
+      - name: Build the SDK from pinned reviewed sources
         shell: bash
         run: |
-          out="$RUNNER_TEMP/sdk-out"
-          GN_ARGS=use_sysroot=false NUM_JOBS=4 \
+          set -euo pipefail
+          # Never bypass hash checks or select another V8 outside build_158_sdk.sh
+          # (note: build.rs uses var_os(...).is_some(), so these MUST be unset, not empty).
+          unset V8_FROM_SOURCE RUSTY_V8_SKIP_DOWNLOAD DOCS_RS DENO_TRYBUILD
+          GN_ARGS="${{ matrix.gn_args }}" NUM_JOBS="${{ matrix.jobs }}" \
             bash crates/turbo-dom-v8/scripts/build_158_sdk.sh \
             "$RUNNER_TEMP/v8-source" "$RUNNER_TEMP/v8-target" "${{ inputs.variant }}" > "$RUNNER_TEMP/sdk.env"
           cat "$RUNNER_TEMP/sdk.env"
 
+      - name: Verify SDK hash policy and timezone regression (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset V8_FROM_SOURCE RUSTY_V8_SKIP_DOWNLOAD DOCS_RS DENO_TRYBUILD
+          set -a; . "$RUNNER_TEMP/sdk.env"; set +a
+          bash crates/turbo-dom-v8/scripts/test_158_sdk_policy.sh "$RUNNER_TEMP/v8-target/release/gn_out"
+
       - name: Package and record digests
         shell: bash
         run: |
+          set -euo pipefail
           set -a; . "$RUNNER_TEMP/sdk.env"; set +a
           mkdir -p "$RUNNER_TEMP/dist"
           lib=$(basename "$RUSTY_V8_ARCHIVE")
@@ -98,7 +161,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload SDK
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: turbo-dom-v8-158-${{ matrix.target }}-${{ inputs.variant }}
           path: ${{ runner.temp }}/dist
