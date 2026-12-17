@@ -62,13 +62,28 @@ fi
     CARGO_TARGET_DIR="$target_dir" cargo build --release ${features[@]+"${features[@]}"}
 )
 
-gn_out="$target_dir/release/gn_out"
+gn_out=""
+for candidate in "$target_dir/release/gn_out" "$target_dir/release/build/gn_out"; do
+  if [[ -d "$candidate" ]]; then
+    gn_out="$candidate"
+    break
+  fi
+done
+if [[ -z "$gn_out" ]]; then
+  gn_out=$(find "$target_dir/release" -maxdepth 4 -type d -name gn_out -print -quit 2>/dev/null || true)
+fi
+if [[ -z "$gn_out" || ! -d "$gn_out" ]]; then
+  echo "ERROR: could not locate gn_out under $target_dir/release" >&2
+  find "$target_dir/release" -maxdepth 3 >&2 || true
+  exit 1
+fi
+echo "Resolved gn_out: $gn_out" >&2
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) library="$gn_out/obj/rusty_v8.lib" ;;
   *) library="$gn_out/obj/librusty_v8.a" ;;
 esac
-test -s "$library"
-test -s "$gn_out/src_binding.rs"
+test -s "$library" || { echo "ERROR: missing or empty library: $library" >&2; ls -la "$gn_out/obj" >&2 || true; exit 1; }
+test -s "$gn_out/src_binding.rs" || { echo "ERROR: missing or empty binding: $gn_out/src_binding.rs" >&2; ls -la "$gn_out" >&2 || true; exit 1; }
 "$python_cmd" "$repo_root/crates/turbo-dom-v8/scripts/prepare_158_native.py" --source "$source_dir" --verify-only
 "$python_cmd" "$repo_root/crates/turbo-dom-v8/scripts/generate_158.py" --native-source "$source_dir" --check
 printf 'RUSTY_V8_ARCHIVE=%s\n' "$library" >&3
