@@ -37,36 +37,18 @@ env:
 
 jobs:
   sdk:
-    name: sdk (${{ matrix.target }}, ${{ matrix.variant }})
-    if: matrix.variant != ''
-    runs-on: ${{ matrix.os }}
+    name: sdk (${{ matrix.platform.target }}, ${{ matrix.variant }})
+    runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 360
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        target: ${{ fromJSON(inputs.targets == 'x86_64-pc-windows-msvc' && '["x86_64-pc-windows-msvc"]' || (inputs.targets == 'aarch64-apple-darwin' && '["aarch64-apple-darwin"]' || (inputs.targets == 'x86_64-unknown-linux-gnu' && '["x86_64-unknown-linux-gnu"]' || (inputs.targets == 'aarch64-unknown-linux-gnu' && '["aarch64-unknown-linux-gnu"]' || '["x86_64-unknown-linux-gnu","aarch64-unknown-linux-gnu","aarch64-apple-darwin","x86_64-pc-windows-msvc"]')))) }}
+        platform: ${{ fromJSON(inputs.targets == 'x86_64-pc-windows-msvc' && '[{"target":"x86_64-pc-windows-msvc","os":"windows-2025","gn_args":"","jobs":"4"}]' || (inputs.targets == 'aarch64-apple-darwin' && '[{"target":"aarch64-apple-darwin","os":"macos-26","gn_args":"","jobs":"3"}]' || (inputs.targets == 'x86_64-unknown-linux-gnu' && '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04","gn_args":"use_sysroot=false","jobs":"4"}]' || (inputs.targets == 'aarch64-unknown-linux-gnu' && '[{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24.04-arm","gn_args":"use_sysroot=false","jobs":"4"}]' || '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04","gn_args":"use_sysroot=false","jobs":"4"},{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24.04-arm","gn_args":"use_sysroot=false","jobs":"4"},{"target":"aarch64-apple-darwin","os":"macos-26","gn_args":"","jobs":"3"},{"target":"x86_64-pc-windows-msvc","os":"windows-2025","gn_args":"","jobs":"4"}]')))) }}
         variant: ${{ fromJSON(github.event_name == 'push' && '["default","simdutf"]' || (inputs.variant == 'both' && '["default","simdutf"]' || format('["{0}"]', inputs.variant || 'default'))) }}
-        include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
-            gn_args: use_sysroot=false
-            jobs: "4"
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
-            gn_args: use_sysroot=false
-            jobs: "4"
-          - target: aarch64-apple-darwin
-            os: macos-26
-            gn_args: ""
-            jobs: "3"
-          - target: x86_64-pc-windows-msvc
-            os: windows-2025
-            gn_args: ""
-            jobs: "4"
     env:
-      CARGO_BUILD_JOBS: ${{ matrix.jobs }}
+      CARGO_BUILD_JOBS: ${{ matrix.platform.jobs }}
     steps:
       - name: Configure exact line endings and symlinks on Windows
         if: runner.os == 'Windows'
@@ -104,7 +86,7 @@ jobs:
           fi
 
       - name: Free Linux x64 disk space
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        if: matrix.platform.target == 'x86_64-unknown-linux-gnu'
         shell: bash
         run: |
           df -h /
@@ -120,7 +102,7 @@ jobs:
           set -euo pipefail
           export GITHUB_ENV
           bash crates/turbo-dom-v8/scripts/install_linux_158_prerequisites.sh
-          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ]; then
+          if [ "${{ matrix.platform.target }}" = "x86_64-unknown-linux-gnu" ]; then
             sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
             key=$(mktemp)
             trap 'rm -f "$key"' EXIT
@@ -186,7 +168,7 @@ jobs:
           fi
           TEMP_ROOT="$RUNNER_TEMP"
           if command -v cygpath >/dev/null 2>&1; then TEMP_ROOT=$(cygpath -m "$RUNNER_TEMP"); fi
-          GN_ARGS="${{ matrix.gn_args }}" NUM_JOBS="${{ matrix.jobs }}" \
+          GN_ARGS="${{ matrix.platform.gn_args }}" NUM_JOBS="${{ matrix.platform.jobs }}" \
             bash crates/turbo-dom-v8/scripts/build_158_sdk.sh \
             "$TEMP_ROOT/v8-source" "$TEMP_ROOT/v8-target" "${{ matrix.variant }}" > "$RUNNER_TEMP/sdk.env"
           cat "$RUNNER_TEMP/sdk.env"
@@ -204,7 +186,7 @@ jobs:
       - name: Package canonical .tar.gz SDK bundle and record digests
         shell: bash
         env:
-          TARGET: ${{ matrix.target }}
+          TARGET: ${{ matrix.platform.target }}
           VARIANT: ${{ matrix.variant }}
         run: |
           set -euo pipefail
@@ -271,16 +253,16 @@ jobs:
           print(json.dumps(record, indent=2))
           PY
           {
-            echo "### ${{ matrix.target }} (${{ matrix.variant }})"
+            echo "### ${{ matrix.platform.target }} (${{ matrix.variant }})"
             echo '```json'
-            cat "$RUNNER_TEMP/dist/record-${{ matrix.target }}-${{ matrix.variant }}.json"
+            cat "$RUNNER_TEMP/dist/record-${{ matrix.platform.target }}-${{ matrix.variant }}.json"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload SDK bundle artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: turbo-dom-v8-158-${{ matrix.target }}-${{ matrix.variant }}
+          name: turbo-dom-v8-158-${{ matrix.platform.target }}-${{ matrix.variant }}
           path: ${{ runner.temp }}/dist
           if-no-files-found: error
           retention-days: 90
