@@ -59,7 +59,7 @@ fi
 (
   cd "$source_dir"
   V8_FROM_SOURCE=1 NUM_JOBS="${NUM_JOBS:-1}" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" \
-    CARGO_TARGET_DIR="$target_dir" cargo build --release "${features[@]}"
+    CARGO_TARGET_DIR="$target_dir" cargo build --release ${features[@]+"${features[@]}"}
 )
 
 gn_out="$target_dir/release/gn_out"

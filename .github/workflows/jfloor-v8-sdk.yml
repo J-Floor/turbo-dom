@@ -38,6 +38,7 @@ env:
 jobs:
   sdk:
     name: sdk (${{ matrix.target }}, ${{ matrix.variant }})
+    if: matrix.variant != ''
     runs-on: ${{ matrix.os }}
     timeout-minutes: 360
     permissions:
