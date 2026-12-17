@@ -56,25 +56,31 @@ elif [[ "$variant" != default ]]; then
   echo "unsupported V8 variant: $variant" >&2
   exit 2
 fi
+target_args=()
+release_root="$target_dir/release"
+if [[ -n "${RUST_TARGET:-}" ]]; then
+  target_args=(--target "$RUST_TARGET")
+  release_root="$target_dir/$RUST_TARGET/release"
+fi
 (
   cd "$source_dir"
   V8_FROM_SOURCE=1 NUM_JOBS="${NUM_JOBS:-1}" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" \
-    CARGO_TARGET_DIR="$target_dir" cargo build --release ${features[@]+"${features[@]}"}
+    CARGO_TARGET_DIR="$target_dir" cargo build --release ${target_args[@]+"${target_args[@]}"} ${features[@]+"${features[@]}"}
 )
 
 gn_out=""
-for candidate in "$target_dir/release/gn_out" "$target_dir/release/build/gn_out"; do
+for candidate in "$release_root/gn_out" "$release_root/build/gn_out" "$target_dir/release/gn_out" "$target_dir/release/build/gn_out"; do
   if [[ -d "$candidate" ]]; then
     gn_out="$candidate"
     break
   fi
 done
 if [[ -z "$gn_out" ]]; then
-  gn_out=$(find "$target_dir/release" -maxdepth 4 -type d -name gn_out -print -quit 2>/dev/null || true)
+  gn_out=$(find "$target_dir" -maxdepth 5 -type d -name gn_out -print -quit 2>/dev/null || true)
 fi
 if [[ -z "$gn_out" || ! -d "$gn_out" ]]; then
-  echo "ERROR: could not locate gn_out under $target_dir/release" >&2
-  find "$target_dir/release" -maxdepth 3 >&2 || true
+  echo "ERROR: could not locate gn_out under $target_dir" >&2
+  find "$target_dir" -maxdepth 4 >&2 || true
   exit 1
 fi
 echo "Resolved gn_out: $gn_out" >&2

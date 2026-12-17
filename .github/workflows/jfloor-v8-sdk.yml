@@ -45,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(inputs.targets == 'linux-win' && '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04","gn_args":"use_sysroot=false","jobs":"4"},{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24.04-arm","gn_args":"use_sysroot=false","jobs":"4"},{"target":"x86_64-pc-windows-msvc","os":"windows-2025","gn_args":"","jobs":"4"}]' || (inputs.targets == 'x86_64-pc-windows-msvc' && '[{"target":"x86_64-pc-windows-msvc","os":"windows-2025","gn_args":"","jobs":"4"}]' || (inputs.targets == 'aarch64-apple-darwin' && '[{"target":"aarch64-apple-darwin","os":"macos-26","gn_args":"","jobs":"3"}]' || (inputs.targets == 'x86_64-unknown-linux-gnu' && '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04","gn_args":"use_sysroot=false","jobs":"4"}]' || (inputs.targets == 'aarch64-unknown-linux-gnu' && '[{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24.04-arm","gn_args":"use_sysroot=false","jobs":"4"}]' || '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04","gn_args":"use_sysroot=false","jobs":"4"},{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24.04-arm","gn_args":"use_sysroot=false","jobs":"4"},{"target":"aarch64-apple-darwin","os":"macos-26","gn_args":"","jobs":"3"},{"target":"x86_64-pc-windows-msvc","os":"windows-2025","gn_args":"","jobs":"4"}]'))))) }}
+        platform: ${{ fromJSON(inputs.targets == 'linux-win' && '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04","gn_args":"use_sysroot=false","jobs":"4"},{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24.04-arm","gn_args":"use_sysroot=false","jobs":"4"},{"target":"x86_64-pc-windows-msvc","os":"windows-2025","gn_args":"","jobs":"4"}]' || (inputs.targets == 'x86_64-pc-windows-msvc' && '[{"target":"x86_64-pc-windows-msvc","os":"windows-2025","gn_args":"","jobs":"4"}]' || (inputs.targets == 'aarch64-apple-darwin' && '[{"target":"aarch64-apple-darwin","os":"macos-15-intel","gn_args":"","jobs":"4"}]' || (inputs.targets == 'x86_64-unknown-linux-gnu' && '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04","gn_args":"use_sysroot=false","jobs":"4"}]' || (inputs.targets == 'aarch64-unknown-linux-gnu' && '[{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24.04-arm","gn_args":"use_sysroot=false","jobs":"4"}]' || '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04","gn_args":"use_sysroot=false","jobs":"4"},{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24.04-arm","gn_args":"use_sysroot=false","jobs":"4"},{"target":"aarch64-apple-darwin","os":"macos-15-intel","gn_args":"","jobs":"4"},{"target":"x86_64-pc-windows-msvc","os":"windows-2025","gn_args":"","jobs":"4"}]'))))) }}
         variant: ${{ fromJSON(github.event_name == 'push' && '["default","simdutf"]' || (inputs.variant == 'both' && '["default","simdutf"]' || format('["{0}"]', inputs.variant || 'default'))) }}
     env:
       CARGO_BUILD_JOBS: ${{ matrix.platform.jobs }}
@@ -71,6 +71,7 @@ jobs:
           set -euo pipefail
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --no-self-update
           rustup default "$RUST_TOOLCHAIN"
+          rustup target add "${{ matrix.platform.target }}"
           rustc --version
 
       - name: Verify the pinned source identity
@@ -126,14 +127,20 @@ jobs:
           xcrun --show-sdk-path
           python3 --version
           # Ensure bindgen has libclang >= 21.1 for V8 C++20 headers.
-          if [ -d /opt/homebrew/opt/llvm/lib ] && /opt/homebrew/opt/llvm/bin/clang --version | head -n 1 | grep -Eq 'version (2[1-9]|[3-9][0-9])\.'; then
-            echo "LIBCLANG_PATH=/opt/homebrew/opt/llvm/lib" >> "$GITHUB_ENV"
-          else
+          llvm_prefix=""
+          for candidate in /opt/homebrew/opt/llvm /usr/local/opt/llvm; do
+            if [ -d "$candidate/lib" ] && "$candidate/bin/clang" --version | head -n 1 | grep -Eq 'version (2[1-9]|[3-9][0-9])\.'; then
+              llvm_prefix="$candidate"
+              break
+            fi
+          done
+          if [ -z "$llvm_prefix" ]; then
             brew install llvm
             llvm_prefix="$(brew --prefix llvm)"
-            test -d "$llvm_prefix/lib"
-            echo "LIBCLANG_PATH=$llvm_prefix/lib" >> "$GITHUB_ENV"
           fi
+          test -d "$llvm_prefix/lib"
+          echo "LIBCLANG_PATH=$llvm_prefix/lib" >> "$GITHUB_ENV"
+          echo "RUSTY_V8_BINDGEN_RESOURCE_DIR=$("$llvm_prefix/bin/clang" -print-resource-dir)" >> "$GITHUB_ENV"
 
       - name: Windows toolchain verification (MSVC + Python)
         if: runner.os == 'Windows'
@@ -168,13 +175,16 @@ jobs:
           fi
           TEMP_ROOT="$RUNNER_TEMP"
           if command -v cygpath >/dev/null 2>&1; then TEMP_ROOT=$(cygpath -m "$RUNNER_TEMP"); fi
+          if [ "$RUNNER_OS" = "macOS" ] && [ "$RUNNER_ARCH" = "X64" ] && [ "${{ matrix.platform.target }}" = "aarch64-apple-darwin" ]; then
+            export RUST_TARGET="aarch64-apple-darwin"
+          fi
           GN_ARGS="${{ matrix.platform.gn_args }}" NUM_JOBS="${{ matrix.platform.jobs }}" \
             bash crates/turbo-dom-v8/scripts/build_158_sdk.sh \
             "$TEMP_ROOT/v8-source" "$TEMP_ROOT/v8-target" "${{ matrix.variant }}" > "$RUNNER_TEMP/sdk.env"
           cat "$RUNNER_TEMP/sdk.env"
 
       - name: Verify SDK hash policy and timezone regression (Unix)
-        if: runner.os != 'Windows' && matrix.variant == 'default'
+        if: runner.os != 'Windows' && matrix.variant == 'default' && !(runner.os == 'macOS' && runner.arch == 'X64')
         shell: bash
         run: |
           set -euo pipefail
