@@ -40,24 +40,29 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        target:
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
+          - aarch64-apple-darwin
+          - x86_64-pc-windows-msvc
+        variant: ${{ fromJSON(github.event_name == 'push' && '["default","simdutf"]' || (inputs.variant == 'both' && '["default","simdutf"]' || format('["{0}"]', inputs.variant || 'default'))) }}
         include:
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
             gn_args: use_sysroot=false
             jobs: "4"
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
             gn_args: use_sysroot=false
             jobs: "4"
-          - os: macos-15
-            target: aarch64-apple-darwin
+          - target: aarch64-apple-darwin
+            os: macos-15
             gn_args: ""
             jobs: "2"
-          - os: windows-2022
-            target: x86_64-pc-windows-msvc
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
             gn_args: ""
             jobs: "4"
-        variant: ${{ fromJSON(github.event_name == 'push' && '["default","simdutf"]' || (inputs.variant == 'both' && '["default","simdutf"]' || format('["{0}"]', inputs.variant || 'default'))) }}
     env:
       CARGO_BUILD_JOBS: ${{ matrix.jobs }}
     steps:
@@ -86,7 +91,11 @@ jobs:
           set -euo pipefail
           PY=$(command -v python3 || command -v python)
           "$PY" scripts/prepare-generated.py --download
-          git status --porcelain --untracked-files=no | tee /dev/stderr | (! grep .)
+          dirty=$(git status --porcelain --untracked-files=no)
+          if [ -n "$dirty" ]; then
+            printf '%s\n' "$dirty" >&2
+            exit 1
+          fi
 
       - name: Free Linux x64 disk space
         if: matrix.target == 'x86_64-unknown-linux-gnu'
@@ -171,9 +180,11 @@ jobs:
           # (build.rs uses var_os(...).is_some(), so these MUST be unset, not empty).
           unset V8_FROM_SOURCE RUSTY_V8_SKIP_DOWNLOAD DOCS_RS DENO_TRYBUILD
           export RUSTUP_TOOLCHAIN="$RUST_TOOLCHAIN"
+          TEMP_ROOT="$RUNNER_TEMP"
+          if command -v cygpath >/dev/null 2>&1; then TEMP_ROOT=$(cygpath -m "$RUNNER_TEMP"); fi
           GN_ARGS="${{ matrix.gn_args }}" NUM_JOBS="${{ matrix.jobs }}" \
             bash crates/turbo-dom-v8/scripts/build_158_sdk.sh \
-            "$RUNNER_TEMP/v8-source" "$RUNNER_TEMP/v8-target" "${{ matrix.variant }}" > "$RUNNER_TEMP/sdk.env"
+            "$TEMP_ROOT/v8-source" "$TEMP_ROOT/v8-target" "${{ matrix.variant }}" > "$RUNNER_TEMP/sdk.env"
           cat "$RUNNER_TEMP/sdk.env"
 
       - name: Verify SDK hash policy and timezone regression (Unix)
