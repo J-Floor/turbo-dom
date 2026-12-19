@@ -58,7 +58,7 @@ fn dispatch(
         return;
     }
     if operation == "clear" {
-        with_tree_mut(|tree| tree.clear_custom_states(handle));
+        with_tree_mut_no_ownership(|tree| tree.clear_custom_states(handle));
         return;
     }
     // add / delete pass the state already converted to a string.
@@ -66,13 +66,13 @@ fn dispatch(
     let key = string_code_units(scope, key);
     match operation.as_str() {
         "add" => {
-            with_tree_mut(|tree| tree.set_custom_state_utf16(handle, &key, true));
+            with_tree_mut_no_ownership(|tree| tree.set_custom_state_utf16(handle, &key, true));
         }
         // "delete", the only other operation element_internals.js calls.
         _ => {
             let present =
                 with_tree(|tree| tree.has_custom_state_utf16(handle, &key)).unwrap_or(false);
-            with_tree_mut(|tree| tree.set_custom_state_utf16(handle, &key, false));
+            with_tree_mut_no_ownership(|tree| tree.set_custom_state_utf16(handle, &key, false));
             rv.set(v8::Boolean::new(scope, present).into());
         }
     }

@@ -841,6 +841,10 @@ pub(super) fn fullscreen_elements() -> Vec<Handle> {
     state(|state| state.fullscreen.iter().map(|entry| entry.node).collect()).unwrap_or_default()
 }
 
+pub(super) fn has_fullscreen() -> bool {
+    state(|state| !state.fullscreen.is_empty()).unwrap_or(false)
+}
+
 pub(super) fn install(scope: &mut v8::PinScope) {
     let global = scope.get_current_context().global(scope);
     bind_method(scope, global, "__activationNative", dispatch);

@@ -28,6 +28,7 @@ impl ChildListScope {
         let pending = {
             let mut accumulator = self.accumulator.borrow_mut();
             accumulator.depth -= 1;
+            CHILD_LIST_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
             (accumulator.depth == 0)
                 .then(|| accumulator.pending.take())
                 .flatten()
@@ -53,6 +54,7 @@ impl Drop for ChildListScope {
     fn drop(&mut self) {
         if !self.finished {
             self.accumulator.borrow_mut().depth -= 1;
+            CHILD_LIST_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
             self.remove_if_finished();
         }
     }
@@ -94,7 +96,8 @@ pub(crate) fn begin(scope: &mut v8::PinScope, target: v8::Local<v8::Object>) -> 
             .observers
             .borrow()
             .iter()
-            .filter_map(|weak| weak.to_local(scope))
+            .filter(|(_, mask)| (mask & INTEREST_CHILD_LIST) != 0)
+            .filter_map(|(weak, _)| weak.to_local(scope))
             .collect::<Vec<_>>();
         let mut recipients = Vec::new();
         for observer in observers {
@@ -120,6 +123,7 @@ pub(crate) fn begin(scope: &mut v8::PinScope, target: v8::Local<v8::Object>) -> 
         accumulator
     });
     accumulator.borrow_mut().depth += 1;
+    CHILD_LIST_DEPTH.with(|d| d.set(d.get() + 1));
     ChildListScope {
         registry,
         accumulator,
@@ -204,7 +208,8 @@ pub(super) fn route<'s>(
             .observers
             .borrow()
             .iter()
-            .filter_map(|weak| weak.to_local(scope))
+            .filter(|(_, mask)| (mask & INTEREST_CHILD_LIST) != 0)
+            .filter_map(|(weak, _)| weak.to_local(scope))
             .collect::<Vec<_>>();
         for observer in observers {
             if let Some(transients) = function(scope, observer, "transients") {

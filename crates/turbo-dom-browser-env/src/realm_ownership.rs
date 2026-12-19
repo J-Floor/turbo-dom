@@ -62,6 +62,12 @@ pub struct DocumentGraph {
     placed: HashMap<u32, u32>,
     /// Ids whose wrapper object was (re)observed since the last component reconcile.
     fresh: HashSet<u32>,
+    /// True whenever a wrapper left `wrappers` (via `sweep`, `invalidate_wrapper`, or `forget`)
+    /// and may still have an entry in `placed` or `connected`.
+    needs_evict: bool,
+    /// Specific wrapper ids removed from `wrappers` since the last `evict_gone`, so eviction
+    /// touches only dead ids instead of scanning all live entries in `placed`.
+    gone_ids: Vec<u32>,
     next_helper: u32,
 }
 impl DocumentGraph {
@@ -89,6 +95,8 @@ impl DocumentGraph {
             components: HashMap::default(),
             placed: HashMap::default(),
             fresh: HashSet::default(),
+            needs_evict: false,
+            gone_ids: Vec::new(),
             next_helper,
         })
     }
@@ -209,15 +217,76 @@ impl DocumentGraph {
         let owner = self.context.to_local(scope)?;
         let scope = &mut v8::ContextScope::new(scope, owner);
         let document = self.document.to_local(scope)?;
+        let mut changed = false;
         for id in self.connected.difference(connected) {
             release(scope, document, *id)?;
+            changed = true;
         }
         for id in connected.difference(&self.connected) {
             if let Some(wrapper) = self.wrappers.get(id).and_then(|weak| weak.to_local(scope)) {
                 retain(scope, document, *id, wrapper.into())?;
             }
+            changed = true;
         }
-        self.connected = connected.clone();
+        if changed {
+            self.connected = connected.clone();
+        }
+        Some(())
+    }
+    /// Incrementally reconcile only the wrappers whose composed root may have changed
+    /// (plus any collected wrappers when `needs_evict` is set).
+    pub fn reconcile_incremental(
+        &mut self,
+        scope: &mut v8::PinScope,
+        dirty: &[(u32, u32, bool)],
+    ) -> Option<()> {
+        if dirty.is_empty() && !self.needs_evict {
+            return Some(());
+        }
+        let owner = self.context.to_local(scope)?;
+        let scope = &mut v8::ContextScope::new(scope, owner);
+        let document = self.document.to_local(scope)?;
+        if self.needs_evict {
+            self.evict_gone(scope, document)?;
+        }
+        if dirty.is_empty() {
+            return Some(());
+        }
+        let mut keys: Option<(v8::Local<v8::Private>, v8::Local<v8::Private>)> = None;
+        for &(id, target, is_connected) in dirty {
+            let mut connected_flipped = false;
+            if is_connected {
+                if self.connected.insert(id) {
+                    connected_flipped = true;
+                }
+            } else if self.connected.remove(&id) {
+                release(scope, document, id)?;
+            }
+            let was_fresh = self.fresh.remove(&id);
+            let needs_move = self.placed.get(&id) != Some(&target) || was_fresh;
+            if needs_move {
+                if let Some(wrapper) = self.wrappers.get(&id).and_then(|weak| weak.to_local(scope))
+                {
+                    let (owner_key, refs_key) = match keys {
+                        Some(pair) => pair,
+                        None => {
+                            let pair = (
+                                key(scope, "turbo-dom.ownership.component-owner")?,
+                                key(scope, "turbo-dom.ownership.component-nodes")?,
+                            );
+                            keys = Some(pair);
+                            pair
+                        }
+                    };
+                    self.apply_move(scope, document, id, target, wrapper, owner_key, refs_key)?;
+                }
+            } else if connected_flipped {
+                if let Some(wrapper) = self.wrappers.get(&id).and_then(|weak| weak.to_local(scope))
+                {
+                    retain(scope, document, id, wrapper.into())?;
+                }
+            }
+        }
         Some(())
     }
     /// Every disconnected native subtree is one collectible ownership component.
@@ -235,9 +304,14 @@ impl DocumentGraph {
         let owner = self.context.to_local(scope)?;
         let scope = &mut v8::ContextScope::new(scope, owner);
         let document = self.document.to_local(scope)?;
-        self.evict_gone(scope)?;
+        if self.needs_evict {
+            self.evict_gone(scope, document)?;
+        }
         let moves = self.pending_moves(scope, &root);
         self.fresh.clear();
+        if moves.is_empty() {
+            return Some(());
+        }
         let owner_key = key(scope, "turbo-dom.ownership.component-owner")?;
         let refs_key = key(scope, "turbo-dom.ownership.component-nodes")?;
         for (id, target, wrapper) in moves {
@@ -247,19 +321,25 @@ impl DocumentGraph {
     }
 
     /// Evict every placed wrapper whose JS object has been collected (no longer in wrappers).
-    fn evict_gone(&mut self, scope: &mut v8::PinScope) -> Option<()> {
-        let gone = self
-            .placed
-            .keys()
-            .filter(|id| !self.wrappers.contains_key(id))
-            .copied()
-            .collect::<Vec<_>>();
+    fn evict_gone<'s>(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        document: v8::Local<'s, v8::Object>,
+    ) -> Option<()> {
+        let gone = std::mem::take(&mut self.gone_ids);
         for id in gone {
+            if self.wrappers.contains_key(&id) {
+                continue;
+            }
+            if self.connected.remove(&id) {
+                release(scope, document, id)?;
+            }
             if let Some(old) = self.placed.remove(&id) {
                 self.leave(scope, old, id)?;
             }
         }
         compact_map(&mut self.placed);
+        self.needs_evict = false;
         Some(())
     }
 
@@ -336,14 +416,20 @@ impl DocumentGraph {
     pub fn invalidate_wrapper(&mut self, id: u32) {
         // Keep the connected entry until the next non-terminating reconciliation
         // can release its private V8 edge; this operation allocates no JS objects.
-        self.wrappers.remove(&id);
+        if self.wrappers.remove(&id).is_some() {
+            self.gone_ids.push(id);
+            self.needs_evict = true;
+        }
     }
     pub fn forget(&mut self, scope: &mut v8::PinScope, id: u32) -> Option<()> {
         if let Some(document) = self.document.to_local(scope) {
             release(scope, document, id)?;
         }
         self.connected.remove(&id);
-        self.wrappers.remove(&id);
+        if self.wrappers.remove(&id).is_some() {
+            self.gone_ids.push(id);
+            self.needs_evict = true;
+        }
         Some(())
     }
     /// The document's tree was replaced (turbo-dom#249 attach): every node id but the
@@ -363,6 +449,8 @@ impl DocumentGraph {
         self.components.clear();
         self.placed.clear();
         self.fresh.clear();
+        self.gone_ids.clear();
+        self.needs_evict = false;
         // The document's own ownership component lists every wrapper of its composed tree:
         // leave only the document in it, so the old tree's wrappers are not kept alive (nor
         // carried into a startup snapshot; round-1 review #15).
@@ -396,7 +484,18 @@ impl DocumentGraph {
         !self.context.is_empty()
     }
     pub fn sweep(&mut self) {
-        self.wrappers.retain(|_, weak| !weak.is_empty());
+        let gone = &mut self.gone_ids;
+        let before = gone.len();
+        self.wrappers.retain(|&id, weak| {
+            let alive = !weak.is_empty();
+            if !alive {
+                gone.push(id);
+            }
+            alive
+        });
+        if gone.len() != before {
+            self.needs_evict = true;
+        }
         self.components.retain(|_, weak| !weak.is_empty());
         self.fresh.retain(|id| self.wrappers.contains_key(id));
         compact_map(&mut self.wrappers);
@@ -404,6 +503,12 @@ impl DocumentGraph {
         if self.fresh.capacity() > self.wrappers.len().saturating_mul(4).max(64) {
             self.fresh.shrink_to_fit();
         }
+    }
+    pub fn has_wrapper(&self, id: u32) -> bool {
+        self.wrappers.contains_key(&id)
+    }
+    pub fn has_fresh(&self) -> bool {
+        !self.fresh.is_empty()
     }
     pub fn cached(&self) -> usize {
         self.wrappers.len()

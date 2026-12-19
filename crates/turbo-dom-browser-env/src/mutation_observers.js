@@ -39,9 +39,11 @@
   }
   const MutationRecord=make(function(){throw new TypeErrorValue('Illegal constructor');},'MutationRecord',0,true,true);
   const recordPrototype=MutationRecord.prototype;
-  for(const name of ['type','target','addedNodes','removedNodes','previousSibling','nextSibling','attributeName','attributeNamespace','oldValue']){
+  for(const name of ['type','target','previousSibling','nextSibling','attributeName','attributeNamespace','oldValue']){
     define(recordPrototype,name,{__proto__:null,get:make(function(){const value=get(records,this);if(!value)throw new TypeErrorValue('Illegal invocation');return value[name];},'get '+name,0),enumerable:true,configurable:true});
   }
+  define(recordPrototype,'addedNodes',{__proto__:null,get:make(function(){const value=get(records,this);if(!value)throw new TypeErrorValue('Illegal invocation');return value.addedNodes||(value.addedNodes=list(value.rawAdded));},'get addedNodes',0),enumerable:true,configurable:true});
+  define(recordPrototype,'removedNodes',{__proto__:null,get:make(function(){const value=get(records,this);if(!value)throw new TypeErrorValue('Illegal invocation');return value.removedNodes||(value.removedNodes=list(value.rawRemoved));},'get removedNodes',0),enumerable:true,configurable:true});
   define(recordPrototype,Symbol.toStringTag,{__proto__:null,value:'MutationRecord',configurable:true});
   define(MutationRecord,'prototype',{__proto__:null,writable:false});
   define(g,'MutationRecord',{__proto__:null,value:MutationRecord,writable:true,configurable:true});
@@ -75,9 +77,29 @@
   function release(observer,rows) {
     for(let index=0;index<rows.length;index++){const target=read(rows[index].target);if(target)native('anchor',observer,target,false);}
   }
+  function syncInterest(observer,value) {
+    let mask=0;
+    for(let index=0;index<value.registrations.length;index++){
+      const o=value.registrations[index].options;
+      if(o.attributes)mask|=1;
+      if(o.characterData)mask|=2;
+      if(o.childList||o.subtree)mask|=4;
+    }
+    for(let index=0;index<value.transients.length;index++){
+      const o=value.transients[index].options;
+      if(o.attributes)mask|=1;
+      if(o.characterData)mask|=2;
+      if(o.childList||o.subtree)mask|=4;
+    }
+    if(mask!==value.interest){value.interest=mask;native('interest',observer,mask);}
+  }
+  function scheduleObserver(observer,value) {
+    if(!value.scheduled){value.scheduled=true;native('schedule',observer);}
+  }
   function removeTransients(observer,value) {
     release(observer,value.transients);value.transients=[];
     for(let index=0;index<value.registrations.length;index++){const target=read(value.registrations[index].target);if(target)native('anchor',observer,target,true);}
+    syncInterest(observer,value);
   }
   function matching(registration,event) {
     const target=read(registration.target),option=registration.options;
@@ -97,14 +119,14 @@
       const target=event.removed[at];append(value.transients,{__proto__:null,target:new WeakRefValue(target),options:sources[index].options,source:sources[index].source||sources[index]});
       native('anchor',observer,target,true);
     }
-    if(sources.length)native('schedule',observer);
+    if(sources.length){syncInterest(observer,value);scheduleObserver(observer,value);}
   }
   function enqueue(observer,value,event,interested,old,groups) {
     if(event.type==='childList'&&event.removed.length)addTransients(observer,value,event,groups);
     if(!interested)return;
     const record=create(recordPrototype);
-    put(records,record,{__proto__:null,type:event.type,target:event.target,addedNodes:list(event.added),removedNodes:list(event.removed),previousSibling:event.previousSibling,nextSibling:event.nextSibling,attributeName:event.attributeName,attributeNamespace:event.attributeNamespace,oldValue:old?event.oldValue:null});
-    append(value.queue,record);native('schedule',observer);
+    put(records,record,{__proto__:null,type:event.type,target:event.target,rawAdded:event.added,rawRemoved:event.removed,addedNodes:null,removedNodes:null,previousSibling:event.previousSibling,nextSibling:event.nextSibling,attributeName:event.attributeName,attributeNamespace:event.attributeNamespace,oldValue:old?event.oldValue:null});
+    append(value.queue,record);scheduleObserver(observer,value);
   }
   function queue(observer,value,event) {
     let interested=false,old=false;
@@ -125,11 +147,11 @@
   const MutationObserver=make(function(callback){
     if(!new.target)throw new TypeErrorValue('Please use the new operator');
     if(typeof callback!=='function')throw new TypeErrorValue('Callback must be a function');
-    const observer=this,value={__proto__:null,callback,queue:[],registrations:[],transients:[]};put(states,observer,value);
+    const observer=this,value={__proto__:null,callback,queue:[],registrations:[],transients:[],scheduled:false,interest:0};put(states,observer,value);
     native('register',observer,event=>queue(observer,value,event),()=>{
-      const rows=value.queue;value.queue=[];removeTransients(observer,value);
+      value.scheduled=false;const rows=value.queue;value.queue=[];removeTransients(observer,value);
       if(rows.length)apply(value.callback,observer,[rows,observer]);
-    },event=>captureChildList(observer,value,event),event=>addTransients(observer,value,event,[value.registrations,value.transients]));
+    },event=>captureChildList(observer,value,event),event=>addTransients(observer,value,event,[value.registrations,value.transients]),()=>{value.scheduled=false;});
   },'MutationObserver',1,true,true);
   const prototype=MutationObserver.prototype;
   function method(name,length,fn){define(prototype,name,{__proto__:null,value:make(fn,name,length),writable:true,enumerable:true,configurable:true});}
@@ -143,7 +165,7 @@
       value.transients=keep;registration.options=option;
       for(let index=0;index<keep.length;index++){const node=read(keep[index].target);if(node)native('anchor',this,node,true);}
     }else append(value.registrations,{__proto__:null,target:new WeakRefValue(target),options:option});
-    native('anchor',this,target,true);native('recordTree',target);
+    native('anchor',this,target,true);syncInterest(this,value);native('recordTree',target);
   });
   method('disconnect',0,function(){const value=state(this);native('flush');release(this,value.registrations);value.registrations=[];removeTransients(this,value);value.queue=[];});
   method('takeRecords',0,function(){const value=state(this);native('flush');const rows=value.queue;value.queue=[];return rows;});

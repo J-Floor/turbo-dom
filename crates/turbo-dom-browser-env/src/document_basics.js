@@ -255,6 +255,7 @@
   ns.internalsLiveCollection = live;
   ns.formCollectionFactory={live,getRecord,setIterator:read=>{formIteratorRead=read;}};
   let epoch = null;
+  ns.mutationEpoch = () => (epoch === null ? (epoch = native('epoch')) : epoch);
   const caches = new WeakMap(), cacheGet=WeakMap.prototype.get.bind(caches),cacheSet=WeakMap.prototype.set.bind(caches);
   function cached(receiver, key, read, namedProperties = true) {
     let cache = cacheGet(receiver);

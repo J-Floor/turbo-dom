@@ -124,6 +124,83 @@
       return $apply(receiver[name],receiver,rest);};};
     var out={__proto__:null},names=['get','set','has','delete','clear','add','slice','forEach','test','trim','push','indexOf','startsWith','splice','replace','toLowerCase','toUpperCase','map','concat','join','some','lastIndexOf','exec','filter','every','call','apply','endsWith','includes','split','charCodeAt','find'];
     for(var i=0;i<names.length;i++)out[names[i]]=dispatch(names[i]);
+    // Zero-allocation specializations for the hottest engine-internal $c operations
+    // (avoids allocating `rest` / `withReceiver` arrays and megamorphic Reflect.apply).
+    var fnCall=Function.prototype.call;
+    var wmGet=weakMaps.get,wmSet=weakMaps.set,wmHas=weakMaps.has,wmDel=weakMaps.delete;
+    var mGet=maps.get,mSet=maps.set,mHas=maps.has,mDel=maps.delete;
+    var sHas=sets.has,sAdd=sets.add,sDel=sets.delete;
+    var wsHas=weakSets.has,wsAdd=weakSets.add,wsDel=weakSets.delete;
+    var strLower=strings.toLowerCase,strUpper=strings.toUpperCase,strTrim=strings.trim,strSlice=strings.slice,strIdx=strings.indexOf,strStarts=strings.startsWith,strEnds=strings.endsWith,strInc=strings.includes,strCharCode=strings.charCodeAt;
+    var arrPush=arrays.push,arrForEach=arrays.forEach,arrIdx=arrays.indexOf,arrInc=arrays.includes,arrSlice=arrays.slice;
+    var rxTest=function(r,s){return $apply(exec,r,[s])!==null;};
+    out.get=function(r,k){
+      if(r instanceof WeakMapType)return $apply(wmGet,r,[k]);
+      if(r instanceof MapType)return $apply(mGet,r,[k]);
+      return $apply(r.get,r,[k]);
+    };
+    out.set=function(r,k,v){
+      if(r instanceof WeakMapType)return $apply(wmSet,r,[k,v]);
+      if(r instanceof MapType)return $apply(mSet,r,[k,v]);
+      return $apply(r.set,r,[k,v]);
+    };
+    out.has=function(r,k){
+      if(r instanceof WeakMapType)return $apply(wmHas,r,[k]);
+      if(r instanceof MapType)return $apply(mHas,r,[k]);
+      if(r instanceof SetType)return $apply(sHas,r,[k]);
+      if(r instanceof WeakSetType)return $apply(wsHas,r,[k]);
+      return $apply(r.has,r,[k]);
+    };
+    out.delete=function(r,k){
+      if(r instanceof WeakMapType)return $apply(wmDel,r,[k]);
+      if(r instanceof MapType)return $apply(mDel,r,[k]);
+      if(r instanceof SetType)return $apply(sDel,r,[k]);
+      if(r instanceof WeakSetType)return $apply(wsDel,r,[k]);
+      return $apply(r.delete,r,[k]);
+    };
+    out.add=function(r,v){
+      if(r instanceof SetType)return $apply(sAdd,r,[v]);
+      if(r instanceof WeakSetType)return $apply(wsAdd,r,[v]);
+      return $apply(r.add,r,[v]);
+    };
+    out.push=function(r,a){
+      if(isArray(r)){
+        if(arguments.length===2){add(r,a);return r.length;}
+        for(var i=1;i<arguments.length;i++)add(r,arguments[i]);
+        return r.length;
+      }
+      return $apply(r.push,r,restOf(arguments,a,arguments[2],arguments[3]));
+    };
+    out.toLowerCase=function(r){return typeof r==='string'?$apply(strLower,r,[]):$apply(r.toLowerCase,r,[]);};
+    out.toUpperCase=function(r){return typeof r==='string'?$apply(strUpper,r,[]):$apply(r.toUpperCase,r,[]);};
+    out.trim=function(r){return typeof r==='string'?$apply(strTrim,r,[]):$apply(r.trim,r,[]);};
+    out.slice=function(r,a,b){
+      if(typeof r==='string')return arguments.length<3?$apply(strSlice,r,[a]):$apply(strSlice,r,[a,b]);
+      if(isArray(r))return arrSlice(r,a,b);
+      return $apply(r.slice,r,arguments.length<3?[a]:[a,b]);
+    };
+    out.indexOf=function(r,a,b){
+      if(typeof r==='string')return arguments.length<3?$apply(strIdx,r,[a]):$apply(strIdx,r,[a,b]);
+      if(isArray(r))return arrIdx(r,a);
+      return $apply(r.indexOf,r,arguments.length<3?[a]:[a,b]);
+    };
+    out.startsWith=function(r,a,b){return typeof r==='string'?(arguments.length<3?$apply(strStarts,r,[a]):$apply(strStarts,r,[a,b])):$apply(r.startsWith,r,[a,b]);};
+    out.endsWith=function(r,a,b){return typeof r==='string'?(arguments.length<3?$apply(strEnds,r,[a]):$apply(strEnds,r,[a,b])):$apply(r.endsWith,r,[a,b]);};
+    out.includes=function(r,a){
+      if(typeof r==='string')return $apply(strInc,r,[a]);
+      if(isArray(r))return arrInc(r,a);
+      return $apply(r.includes,r,[a]);
+    };
+    out.charCodeAt=function(r,i){return typeof r==='string'?$apply(strCharCode,r,[i]):$apply(r.charCodeAt,r,[i]);};
+    out.replace=function(r,p,v){return typeof r==='string'?replace(r,p,v):$apply(r.replace,r,[p,v]);};
+    out.test=function(r,s){return r instanceof RegExpType?rxTest(r,s):$apply(r.test,r,[s]);};
+    out.forEach=function(r,f,s){
+      if(isArray(r))return arrForEach(r,f,s);
+      if(r instanceof MapType)return $apply(maps.forEach,r,[f,s]);
+      if(r instanceof SetType)return $apply(sets.forEach,r,[f,s]);
+      return $apply(r.forEach,r,[f,s]);
+    };
+    void fnCall;void arrPush;
     return out;
   })();
   var computedStyleNativeDocumentQueryAll,compatibilityElementPrototype,computedStyleNativeMatches,computedStyleNativeGetAttribute,computedStyleNativeOwner,computedStyleNativeTag,computedStyleNativeNamespace,computedStyleNativeConnected,computedStyleNativeRoot,computedStyleNativeQueryAll;
@@ -136,6 +213,7 @@
   var canvasMeasureTextNative=g.__canvasMeasureTextNative;delete g.__canvasMeasureTextNative;
   var canvasLengthUnitNative=g.__canvasLengthUnitNative;delete g.__canvasLengthUnitNative;
   var computedFontContext=g.__computedFontContext;delete g.__computedFontContext;
+  var computedElementFlags=g.__computedElementFlags;delete g.__computedElementFlags;
   var computedStyleVersion=g.__computedStyleVersion;delete g.__computedStyleVersion;
   var computedStyleSelectorVersion=g.__computedStyleSelectorVersion;delete g.__computedStyleSelectorVersion;
   var computedStyleGeneration=g.__computedStyleGeneration;delete g.__computedStyleGeneration;
@@ -206,6 +284,7 @@
     return cs.elementNamespace;
   }
   function svgPresentationHints(cs){
+    if(cs.flags!==undefined&&!(cs.flags&64))return;
     if(computedCascadeNamespace(cs)!=='http://www.w3.org/2000/svg')return;
     $c.forEach(['fill','fill-rule','stroke','stroke-width','stroke-linecap','stroke-linejoin','stroke-miterlimit','stroke-dasharray','stroke-dashoffset'],function(name){
       var text=cssApply(computedStyleNativeGetAttribute,cs.el,[name]);
@@ -496,32 +575,40 @@
     var inMath = parentNamespace === namespace;
     return { display: inMath || computedNativeMatches(el, '[display=block i]') ? 'block math' : 'math', position: 'static' };
   }
-  function computedUserAgentDisplayHtml(el, name){
-    for (var i = 0; i < uaDisplayRules.length; i++) if (computedNativeMatches(el, uaDisplayRules[i][0])) return uaDisplayRules[i][1];
+  function computedUserAgentDisplayHtml(el, name, flags){
+    if (flags === undefined) flags = computedElementFlags(el);
+    if ((flags & 4) && name !== 'embed' && computedNativeMatches(el, uaDisplayRules[0][0])) return 'none';
+    if (name === 'dialog' && computedNativeMatches(el, uaDisplayRules[1][0])) return 'none';
+    if ((flags & 8) && computedNativeMatches(el, uaDisplayRules[2][0])) return 'none';
+    if (name === 'input' && computedNativeMatches(el, uaDisplayRules[3][0])) return 'none';
+    if (name === 'audio' && computedNativeMatches(el, uaDisplayRules[4][0])) return 'none';
+    if (name === 'summary' && computedNativeMatches(el, uaDisplayRules[5][0])) return 'list-item';
     return uaDisplayByTag[name] || 'inline';
   }
-  function computedUserAgentPositionHtml(el, name, layer){
-    if (computedNativeMatches(el, '[popover]') || layer === 'modal') return 'fixed';
+  function computedUserAgentPositionHtml(el, name, layer, flags){
+    if (flags === undefined) flags = computedElementFlags(el);
+    if (((flags & 8) && computedNativeMatches(el, '[popover]')) || layer === 'modal') return 'fixed';
     return name === 'dialog' ? 'absolute' : 'static';
   }
-  function computedUserAgentBox(el, layer){
-    var namespace = '', tag = '';
-    try { namespace = cssApply(computedStyleNativeNamespace, el, []); tag = cssApply(computedStyleNativeTag, el, []); } catch(e){}
-    if (namespace === 'http://www.w3.org/1998/Math/MathML') return computedUserAgentMathBox(el, namespace);
-    if (namespace !== 'http://www.w3.org/1999/xhtml') return { display: 'inline', position: 'static' };
+  function computedUserAgentBox(el, layer, flags){
+    if (flags === undefined) flags = computedElementFlags(el);
+    if (flags & 128) return computedUserAgentMathBox(el, 'http://www.w3.org/1998/Math/MathML');
+    if (!(flags & 32)) return { display: 'inline', position: 'static' };
+    var tag = '';
+    try { tag = cssApply(computedStyleNativeTag, el, []); } catch(e){}
     var name = cssApply(cssFontLower, String(tag), []);
-    return { display: computedUserAgentDisplayHtml(el, name), position: computedUserAgentPositionHtml(el, name, layer), topLayer: layer !== '' };
+    return { display: computedUserAgentDisplayHtml(el, name, flags), position: computedUserAgentPositionHtml(el, name, layer, flags), topLayer: layer !== '' };
   }
   // turbo-dom#30, #58: why `el` is in the top layer — 'modal' (a dialog shown with showModal(),
   // which matches :modal), 'fullscreen' (in the fullscreen stack; the root element takes no
   // fullscreen UA values in Chrome 156), 'popover' (an open popover) — or '' when it is not.
-  function computedTopLayer(el){
-    var namespace = '', tag = '';
-    try { namespace = cssApply(computedStyleNativeNamespace, el, []); tag = cssApply(computedStyleNativeTag, el, []); } catch(e){}
-    if (computedNativeMatches(el, ':fullscreen:not(:root)')) return 'fullscreen';
-    if (namespace !== 'http://www.w3.org/1999/xhtml') return '';
-    if (tag === 'DIALOG' && computedNativeMatches(el, ':modal')) return 'modal';
-    return computedNativeMatches(el, '[popover]') && computedNativeMatches(el, ':popover-open') ? 'popover' : '';
+  function computedTopLayer(el, flags){
+    if (flags === undefined) flags = computedElementFlags(el);
+    if ((flags & (2 | 8 | 256)) === 0) return '';
+    if ((flags & 2) && computedNativeMatches(el, ':fullscreen:not(:root)')) return 'fullscreen';
+    if (!(flags & 32)) return '';
+    if ((flags & 256) && computedNativeMatches(el, ':modal')) return 'modal';
+    return (flags & 8) && computedNativeMatches(el, '[popover]') && computedNativeMatches(el, ':popover-open') ? 'popover' : '';
   }
   // ::before / ::after are children of `el`: flex / grid items when it is a flex / grid
   // container (or, as display: contents, when its own parent is).
@@ -1008,7 +1095,9 @@
     }
     return false;
   }
-  function computedMediaChild(el){
+  function computedMediaChild(el, flags){
+    if (flags === undefined) flags = computedElementFlags(el);
+    if ((flags & 16) === 0) return (flags & 1) !== 0;
     var node = el;
     for (var depth = 0; depth < 256; depth++) {
       var context = null; try { context = computedFontContext(node); } catch(e){}
@@ -2099,8 +2188,9 @@
     $c.forEach(['clip-path','offset-path','shape-outside'],function(name){var value=decl[name];if(typeof value==='string'&&$c.test(/shape\(/i,value))set(name,shapeComputed(name,value,font)||value);});
   }
   // One computeStyleFresh read's state, shared by its phases below.
-  function ComputedCascade(el,snapshots,sink,pseudo,deps,base,inFrame){
+  function ComputedCascade(el,snapshots,sink,pseudo,deps,base,inFrame,flags){
     this.el=el;this.snapshots=snapshots;this.sink=sink;this.pseudo=pseudo;this.deps=deps;this.base=base;this.inFrame=inFrame;
+    this.flags=flags;this.fontContext=undefined;this.uaBox=undefined;
     $def(this,'jsdomTextDecoration',{value:null,writable:true});
     this.elementNamespace=undefined;this.decl=null;this.priorities=null;this.uaValues=null;this.expanding=null;this.info=null;this.layer='';
     this.parentStyle=null;this.setProp=null;this.bucketIndex=undefined;this.bucketOrder=undefined;
@@ -2108,6 +2198,17 @@
   }
   // Shield the private memo slot from page-installed Object.prototype setters.
   $def(ComputedCascade.prototype,'elementNamespace',{__proto__:null,value:undefined,writable:true});
+  $def(ComputedCascade.prototype,'flags',{__proto__:null,value:undefined,writable:true});
+  $def(ComputedCascade.prototype,'fontContext',{__proto__:null,value:undefined,writable:true});
+  $def(ComputedCascade.prototype,'uaBox',{__proto__:null,value:undefined,writable:true});
+  function computedCascadeFontContext(cs){
+    if(cs.fontContext===undefined)cs.fontContext=computedFontContext(cs.el);
+    return cs.fontContext;
+  }
+  function computedCascadeUaBox(cs){
+    if(cs.uaBox===undefined)cs.uaBox=computedUserAgentBox(cs.el,cs.layer,cs.flags);
+    return cs.uaBox;
+  }
   function computedCamel(p){ return $c.replace(p,/-([a-z])/g, function(_,c){ return $c.toUpperCase(c); }); }
   // Normalize comma-spacing ("a,b" -> "a, b"): minified emotion rules drop the space, but jest-dom
   // toHaveStyle's expected value is normalized by the browser's CSS parser (which inserts ", "),
@@ -2171,9 +2272,9 @@
     return null;
   }
   function computedPseudoInfoFor(el,pseudo,parentStyle){return pseudo&&pseudo!=='backdrop'&&pseudo!=='before'&&pseudo!=='after'?computedPseudoInfo(el,pseudo,parentStyle):null;}
-  function computedLayerOf(el,pseudo,inFrame){
+  function computedLayerOf(el,pseudo,inFrame,flags){
     var layer='';
-    try { if(pseudo||inFrame||cssApply(computedStyleNativeConnected,el,[]))layer=computedTopLayer(el); } catch(e){}
+    try { if(pseudo||inFrame||cssApply(computedStyleNativeConnected,el,[]))layer=computedTopLayer(el,flags); } catch(e){}
     return layer;
   }
   // Measured Chrome button defaults are UA declarations: every matching author
@@ -2184,14 +2285,14 @@
     if(cs.info)return cs.info.ua;
     if(pseudo)return null;
     if(layer==='modal')return modalDialogUserAgent;
-    if(computedCascadeNamespace(cs)==='http://www.w3.org/1999/xhtml'&&(cs.inFrame||cssApply(computedStyleNativeConnected,el,[]))){var fontContext=computedFontContext(el);if(fontContext&&fontContext[4])return htmlUserAgent(el,cssApply(computedStyleNativeTag,el,[]));}
+    if((cs.flags&32)&&(cs.inFrame||cssApply(computedStyleNativeConnected,el,[]))){var fontContext=computedCascadeFontContext(cs);if(fontContext&&fontContext[4])return htmlUserAgent(el,cssApply(computedStyleNativeTag,el,[]));}
     return null;
   }
   function computedUserAgentDecls(cs){
     var ua=null;
     try { ua=computedBaseUserAgent(cs);
       if(!cs.pseudo&&cs.layer==='fullscreen')ua=$O.assign({},ua||{},fullscreenUserAgent);
-      if(!cs.pseudo&&computedCascadeNamespace(cs)==='http://www.w3.org/1999/xhtml'&&computedNativeMatches(cs.el,'[hidden=until-found i]'))ua=$O.assign({},ua||{},{'content-visibility':'hidden'}); } catch(e){}
+      if(!cs.pseudo&&(cs.flags&36)===36&&computedNativeMatches(cs.el,'[hidden=until-found i]'))ua=$O.assign({},ua||{},{'content-visibility':'hidden'}); } catch(e){}
     return ua;
   }
   function computedBucketMatches(el,sheets,bucketIndex,bucketOrder,pseudo,matched){
@@ -2233,8 +2334,18 @@
     if(sizeHints)$c.forEach($O.keys(sizeHints),function(name){cs.setProp(name,sizeHints[name]);});
     if(!pseudo)svgPresentationHints(cs);
     computedApplySheets(cs);
-    var st = !pseudo && el && __ns.makeInlineStyleDeclaration(el);
-    if (st) cascadeApplyDeclarations(cs,declarationRecord(st));
+    if (!pseudo && el) {
+      var inlineText = $c.call(appliedInlineRead, el);
+      if (inlineText) {
+        var inlineCached = __ns.typedOmProperty && cssShorthand ? $c.get(parsedDeclCache, inlineText) : null;
+        if (inlineCached) {
+          cascadeApplyDeclarations(cs, inlineCached);
+        } else {
+          var st = __ns.makeInlineStyleDeclaration(el);
+          if (st) cascadeApplyDeclarations(cs, declarationRecord(st));
+        }
+      }
+    }
     var important = info ? info.important : !pseudo && cs.layer === 'fullscreen' ? fullscreenImportant : null;
     if (important) $c.forEach($O.keys(important), function(name){ cs.setProp(name, important[name], true); });
   }
@@ -2256,7 +2367,7 @@
   // shadow-scoped rules (shadow <style>, :host, ::slotted) the JS cascade lacks.
   function computedInheritance(cs){
     var el=cs.el,pseudo=cs.pseudo,info=cs.info;
-    try { var inheritContext = computedFontContext(el); cs.inheritParent = pseudo ? el : inheritContext ? inheritContext[2] : null; } catch(e) {}
+    try { var inheritContext = computedCascadeFontContext(cs); cs.inheritParent = pseudo ? el : inheritContext ? inheritContext[2] : null; } catch(e) {}
     // A fresh internal result is already resolved. Reading its public live getter
     // would compute the same ancestors again and double recursion at every level.
     // A view-transition pseudo-element inherits from its parent in the pseudo-element tree.
@@ -2334,14 +2445,14 @@
     var value=cs.decl.display,el=cs.el;
     if((value==null||value==='')&&typeof __ns.cascadeProp==='function'){try{value=__ns.cascadeProp.call(el,'display')||'';}catch(e){value='';}}
     value=$c.toLowerCase($c.trim(String(value==null?'':value)));
-    if(!value||value==='revert'||value==='revert-layer'){try{return computedUserAgentBox(el,cs.layer).display;}catch(e){return '';}}
+    if(!value||value==='revert'||value==='revert-layer'){try{return computedCascadeUaBox(cs).display;}catch(e){return '';}}
     return $c.test(/^[a-z-]+(?: [a-z-]+)*$/,value)?value:'';
   }
   // Web Animations compose over cascaded and inline values; !important declarations win.
   // This inherited keyword controls whether intrinsic size endpoints are a
   // genuine transition candidate; it is needed before canonical CSS updates.
   function computedInterpolateSize(cs){
-    if(!computedConnectedForStyle(cs.el,cs.inFrame))return;
+    if(!computedConnectedForStyle(cs.el,cs.inFrame,cs.flags))return;
     var value=computedCascadedValue(cs,'interpolate-size'),key=computedWideKeyword(value);
     if(value&&!key)return;
     value=key==='initial'?'numeric-only':cs.inheritedValue('interpolate-size')||'numeric-only';
@@ -2387,10 +2498,10 @@
     return color;
   }
   // Children of <video> / <audio> are outside the flat tree: Chrome computes no style for them.
-  function computedConnectedForStyle(el,inFrame){
+  function computedConnectedForStyle(el,inFrame,flags){
     var connected = false;
     try { connected = inFrame || __ns.domAccessor('isConnected',false,'Node').call(el); } catch(e) {}
-    if (connected && computedMediaChild(el)) connected = false;
+    if (connected && computedMediaChild(el,flags)) connected = false;
     return connected;
   }
   function computedColor(cs){
@@ -2399,7 +2510,7 @@
     if (!color && !pseudo && !cs.inFrame) { try { color = __ns.cascadeProp.call(el, 'color'); } catch(e) {} }
     if (cs.info && cs.info.highlight) color = computedHighlightColor(cs, color);
     color = computedColorKeyword(cs, color);
-    cs.connected = computedConnectedForStyle(el, cs.inFrame);
+    cs.connected = computedConnectedForStyle(el, cs.inFrame, cs.flags);
     cs.setProp('color', cs.connected ? normalizeComputedColor(color) : '');
     if (cs.connected) resolveWideKeywords(decl, cs.inheritParent ? $c.get(declarationRecords, cs.parentStyle(cs.inheritParent)) : null, cs.setProp, function(name){ delete decl[name]; delete decl[computedCamel(name)]; },computedEffectInspection?cs.snapshots:null);
   }
@@ -2421,7 +2532,7 @@
   }
   function computedUaBox(cs){
     var pseudo=cs.pseudo,info=cs.info,layer=cs.layer;
-    return pseudo === 'backdrop' ? { display: 'block', position: layer ? 'fixed' : 'absolute', topLayer: layer !== '' } : pseudo ? { display: info ? info.display : 'inline', position: info ? info.position : 'static', topLayer: false } : computedUserAgentBox(cs.el, layer);
+    return pseudo === 'backdrop' ? { display: 'block', position: layer ? 'fixed' : 'absolute', topLayer: layer !== '' } : pseudo ? { display: info ? info.display : 'inline', position: info ? info.position : 'static', topLayer: false } : computedCascadeUaBox(cs);
   }
   function computedInFormattingContainer(cs){
     var pseudo=cs.pseudo,info=cs.info;
@@ -2591,14 +2702,15 @@
     var inFrame = !!el && computedFrameRoot(el) !== null;
     var unavailable = computedStyleUnavailable(el,snapshots,sink,pseudo,inFrame);
     if (unavailable) return unavailable;
-    var cs = new ComputedCascade(el,snapshots,sink,pseudo,deps,base,inFrame);
+    var flags = el ? computedElementFlags(el) : 16;
+    var cs = new ComputedCascade(el,snapshots,sink,pseudo,deps,base,inFrame,flags);
     // Properties are exposed both kebab and camelCase.
     var decl = cs.decl = { __proto__:null, getPropertyValue: function(p){ var v = this[p]; if (v == null) v = this[computedCamel(p)]; return v == null ? '' : String(v); }, getPropertyPriority: function(){ return ''; }, length: 0 };
     cs.priorities = {__proto__:null};
     cs.parentStyle = parentStyle;
     cs.setProp = function(name, val, important){ cascadeSetProp(cs, name, val, important); };
     cs.info = computedPseudoInfoFor(el,pseudo,parentStyle);
-    cs.layer = computedLayerOf(el,pseudo,inFrame);
+    cs.layer = computedLayerOf(el,pseudo,inFrame,flags);
     computedCascadeDecls(cs);
     if (sink) { sink.values = computedSinkValues(decl); return null; }
     computedInheritance(cs);
@@ -3744,7 +3856,44 @@ Object.defineProperty(__ns.DOMException,Symbol.hasInstance,{value:function(value
   function parseLonghandText(name,value){if(!$c.startsWith(name,'--')&&!knownProperty(name))return null;var parsed=typeof cssNativeParse==='function'?cssNativeParse('x { '+name+': '+value+' }'):'x { '+name+': '+value+' }';var body=$c.slice(parsed,$c.indexOf(parsed,'{')+1,$c.lastIndexOf(parsed,'}')),accepted=null;$c.forEach(cssParts(body,';'),function(part){var index=$c.indexOf(part,':');if(index<1||$c.trim($c.slice(part,0,index))!==name)return;var text=$c.trim($c.slice(part,index+1));if($c.test(/\s*!important\s*$/i,text))return;if(!$c.startsWith(name,'--')&&!deferredCssText(text)&&__ns.typedOmValid&&!__ns.typedOmValid(name,text))return;accepted=text;});return accepted;}
   // The [[name, text, pending, raw], ...] a declaration sets, or null when it is invalid.
   function declarationEntries(name,value){name=propertyAlias(name);if(shorthandName(name))return expandShorthandValue(name,value);var text=longhandText(name,value);return text===null?null:[[name,text[0],null,text[1]]];}
-  function parseDeclaration(record,text){record.jsdomTextDecoration=null;if(cssShorthand&&!record.fontFace){record.names=[];record.values=new Map();var list=cssShorthand('declarations',text);for(var index=0;index<list.length;index+=3){var name=list[index];if($c.slice(name,0,2)!=='--')name=$c.toLowerCase(name);var entries=declarationEntries(name,list[index+1]);if(entries){$c.forEach(entries,function(entry){parsedDeclaration(record,entry[0],entry[1],list[index+2]?'important':'',entry[2],entry[3]);});if(name==='text-decoration'&&(!record.jsdomTextDecoration||!record.jsdomTextDecoration.important||list[index+2]))record.jsdomTextDecoration={text:shorthandValue(record,name),important:!!list[index+2]};}}return;}parseLegacyDeclaration(record,text);}
+  var parsedDeclCache=new Map();
+  function parseDeclaration(record,text){
+    record.jsdomTextDecoration=null;
+    if(!text){record.names=[];record.values=new Map();return;}
+    if(cssShorthand&&!record.fontFace){
+      var useCache=!!__ns.typedOmProperty;
+      if(useCache){
+        var cached=$c.get(parsedDeclCache,text);
+        if(cached){
+          record.names=$c.slice(cached.names,0);
+          var map=new Map(),flat=cached.entries;
+          for(var ci=0;ci<flat.length;ci+=2)$c.set(map,flat[ci],flat[ci+1]);
+          record.values=map;
+          record.jsdomTextDecoration=cached.jsdomTextDecoration;
+          return;
+        }
+      }
+      record.names=[];record.values=new Map();
+      var list=cssShorthand('declarations',text);
+      for(var index=0;index<list.length;index+=3){
+        var name=list[index];
+        if($c.slice(name,0,2)!=='--')name=$c.toLowerCase(name);
+        var entries=declarationEntries(name,list[index+1]);
+        if(entries){
+          $c.forEach(entries,function(entry){parsedDeclaration(record,entry[0],entry[1],list[index+2]?'important':'',entry[2],entry[3]);});
+          if(name==='text-decoration'&&(!record.jsdomTextDecoration||!record.jsdomTextDecoration.important||list[index+2]))record.jsdomTextDecoration={text:shorthandValue(record,name),important:!!list[index+2]};
+        }
+      }
+      if(useCache){
+        if($mapSize(parsedDeclCache)>=2048)$c.clear(parsedDeclCache);
+        var snapFlat=[],snapMap=new Map(),snapNames=$c.slice(record.names,0);
+        for(var si=0;si<snapNames.length;si++){var sn=snapNames[si],sv=$c.get(record.values,sn);$c.push(snapFlat,sn,sv);$c.set(snapMap,sn,sv);}
+        $c.set(parsedDeclCache,text,{__proto__:null,names:snapNames,entries:snapFlat,values:snapMap,jsdomTextDecoration:record.jsdomTextDecoration});
+      }
+      return;
+    }
+    parseLegacyDeclaration(record,text);
+  }
   // Accept / reject a legacy-parsed property name before its value is classified.
   function parseLegacyNameKnown(record, name){ return record.fontFace || $c.startsWith(name, '--') || knownProperty(name); }
   // Accept / reject the value through Typed OM once the !important suffix is stripped.
@@ -3818,7 +3967,7 @@ Object.defineProperty(__ns.DOMException,Symbol.hasInstance,{value:function(value
   $c.forEach($O.keys(declarationMethods),function(name){$O.defineProperty(declarationPrototype,name,{value:__ns.makeNativeFunction(declarationMethods[name],name,name==='setProperty'?2:1),writable:true,enumerable:true,configurable:true});});
   $O.defineProperty(declarationPrototype,Symbol.iterator,{value:Array.prototype.values,writable:true,configurable:true});
   function declarationProperty(name,record){if(typeof name!=='string'||$c.startsWith(name,'--'))return null;var cssName=cssPropertyName(name);return knownProperty(cssName)||record&&record.fontFace&&$c.indexOf(['src','font-display','unicode-range','size-adjust','ascent-override','descent-override','line-gap-override'],cssName)>=0?cssName:null;}
-  var cssDeclaration=function(text,owner,parentRule,readOnly,fontFace){var target=$O.create(declarationPrototype),record={__proto__:null,fontFace:!!fontFace,refresh:null,names:[],values:new Map(),owner:owner||null,parentRule:parentRule||null,source:String(text||''),readOnly:!!readOnly},proxy;parseDeclaration(record,record.source);proxy=new Proxy(target,{get:function(obj,key,receiver){var index=cssIndex(key);if(index>=0)return declarationRecord(proxy).names[index];if($R.has(obj,key))return $R.get(obj,key,receiver);var name=declarationProperty(key,record);return name?propertyValue(declarationRecord(proxy),name):undefined;},set:function(obj,key,value,receiver){if(cssIndex(key)>=0)return false;if($R.has(obj,key))return $R.set(obj,key,value,receiver);var name=declarationProperty(key,record);if(name){setDeclaration(declarationRecord(proxy),name,value,'');return true;}return $R.set(obj,key,value,receiver);},has:function(obj,key){return cssIndex(key)>=0?cssIndex(key)<declarationRecord(proxy).names.length:$R.has(obj,key)||!!declarationProperty(key,record);},ownKeys:function(){return $c.concat($c.map(declarationRecord(proxy).names,function(_,i){return String(i);}),$R.ownKeys(target));},getOwnPropertyDescriptor:function(obj,key){var index=cssIndex(key),names=declarationRecord(proxy).names;if(index>=0&&index<names.length)return {value:names[index],writable:false,enumerable:true,configurable:true};var descriptor=$R.getOwnPropertyDescriptor(obj,key);if(descriptor)return descriptor;if($R.has(declarationPrototype,key))return undefined;var name=declarationProperty(key,record);return name?{value:propertyValue(declarationRecord(proxy),name),writable:true,enumerable:true,configurable:true}:undefined;},deleteProperty:function(obj,key){return cssIndex(key)<0&&$R.deleteProperty(obj,key);}});$c.set(declarationRecords,proxy,record);return proxy;};
+  var cssDeclaration=function(text,owner,parentRule,readOnly,fontFace){var target=$O.create(declarationPrototype),record={__proto__:null,fontFace:!!fontFace,refresh:null,names:[],values:new Map(),owner:owner||null,parentRule:parentRule||null,source:String(text||''),readOnly:!!readOnly,jsdomTextDecoration:null},proxy;if(record.source)parseDeclaration(record,record.source);proxy=new Proxy(target,{get:function(obj,key,receiver){var index=cssIndex(key);if(index>=0)return declarationRecord(proxy).names[index];if($R.has(obj,key))return $R.get(obj,key,receiver);var name=declarationProperty(key,record);return name?propertyValue(declarationRecord(proxy),name):undefined;},set:function(obj,key,value,receiver){if(cssIndex(key)>=0)return false;if($R.has(obj,key))return $R.set(obj,key,value,receiver);var name=declarationProperty(key,record);if(name){setDeclaration(declarationRecord(proxy),name,value,'');return true;}return $R.set(obj,key,value,receiver);},has:function(obj,key){return cssIndex(key)>=0?cssIndex(key)<declarationRecord(proxy).names.length:$R.has(obj,key)||!!declarationProperty(key,record);},ownKeys:function(){return $c.concat($c.map(declarationRecord(proxy).names,function(_,i){return String(i);}),$R.ownKeys(target));},getOwnPropertyDescriptor:function(obj,key){var index=cssIndex(key),names=declarationRecord(proxy).names;if(index>=0&&index<names.length)return {value:names[index],writable:false,enumerable:true,configurable:true};var descriptor=$R.getOwnPropertyDescriptor(obj,key);if(descriptor)return descriptor;if($R.has(declarationPrototype,key))return undefined;var name=declarationProperty(key,record);return name?{value:propertyValue(declarationRecord(proxy),name),writable:true,enumerable:true,configurable:true}:undefined;},deleteProperty:function(obj,key){return cssIndex(key)<0&&$R.deleteProperty(obj,key);}});$c.set(declarationRecords,proxy,record);return proxy;};
   var inlineDeclarationReceiver=__ns.domAccessor('nodeType',false,'Element');
   __ns.makeInlineStyleDeclaration=function(element){$c.call(inlineDeclarationReceiver,element);var style=$c.get(inlineDeclarations,element);if(!style){style=cssDeclaration($c.call(appliedInlineRead,element),element);$c.set(inlineDeclarations,element,style);}return style;};
   var computedStyleReader=g.getComputedStyle;
@@ -4451,11 +4600,8 @@ Object.defineProperty(__ns.DOMException,Symbol.hasInstance,{value:function(value
     for (var index = 0; index < list.length; index++) if (list[index].layer !== layers) return false;
     return true;
   }
-  function computedOneSheetEntries(sheet,el,layers,seen){
-    if($c.has(seen,sheet))return [];
-    var kept=computedSnapshotGet(computedSheetCache,sheet);
-    var structure=cssomStructureEpoch();
-    if(kept&&kept.epoch===structure&&computedMediaUnchanged(kept.media)){$c.add(seen,sheet);computedMergeMedia(kept.media);return kept.list;}
+  var computedSetHas=Set.prototype.has,computedSetAdd=Set.prototype.add;
+  function computedBuildOneSheetEntries(sheet,el,layers,seen,structure){
     var outer=computedMediaReads,media={__proto__:null},volatile=computedVolatile,layersBefore=layers.children.length,list;
     computedMediaReads=media;computedVolatile=false;
     try{list=appliedSheetEntries(sheet,el,layers,undefined,seen);}
@@ -4463,6 +4609,13 @@ Object.defineProperty(__ns.DOMException,Symbol.hasInstance,{value:function(value
     var keep=computedSheetKeepable(went,layers,layersBefore,cssItems(sheetRecord(sheet).rules),list);
     computedSnapshotSet(computedSheetCache,sheet,keep?{__proto__:null,epoch:structure,media:media,list:list}:null);
     return list;
+  }
+  function computedOneSheetEntries(sheet,el,layers,seen){
+    if($apply(computedSetHas,seen,[sheet]))return [];
+    var kept=computedSnapshotGet(computedSheetCache,sheet);
+    var structure=cssomStructureEpoch();
+    if(kept&&kept.epoch===structure&&computedMediaUnchanged(kept.media)){$apply(computedSetAdd,seen,[sheet]);computedMergeMedia(kept.media);return kept.list;}
+    return computedBuildOneSheetEntries(sheet,el,layers,seen,structure);
   }
   // Rule buckets (turbo-dom#307): a style rule can select an element only when, for some
   // alternative of its selector list, the element carries every class and id named at the top
@@ -7036,10 +7189,20 @@ Object.defineProperty(__ns.DOMException,Symbol.hasInstance,{value:function(value
     var getNamespace=Object.getOwnPropertyDescriptor(elementProto,'namespaceURI').get;
     var getLocalTag=Object.getOwnPropertyDescriptor(elementProto,'localName').get;
     var nativeAttributes=Object.getOwnPropertyDescriptor(elementProto,'attributes').get;$N.nativeAttributes=nativeAttributes;
-    var mapRecords=new WeakMap(),mapsByElement=new WeakMap(),namedFactory=__ns.makeNamedObject;
+    var mapRecords=new WeakMap(),mapsByElement=new WeakMap(),mapEntryCache=new WeakMap(),namedFactory=__ns.makeNamedObject;
     var namedMapCtor=defineInterface('NamedNodeMap',Object.prototype),namedMapProto=namedMapCtor;
     function mapOwner(map){var record=collectionGet?collectionGet(map):null,owner=record&&record.kind==='NamedNodeMap'?record.owner:collectionGet?null:mapRecords.get(map);if(!owner)throw new TypeError('Illegal invocation');return owner;}
-    function mapEntries(map){return nativeAttributes.call(mapOwner(map));}
+    function cachedOwnerAttributes(owner){
+      var epochView=__ns.mutationEpoch?__ns.mutationEpoch():null;
+      if(!epochView)return nativeAttributes.call(owner);
+      var current=epochView[0],cached=$apply($wmGet,mapEntryCache,[owner]);
+      if(cached&&cached.epoch===current)return cached.entries;
+      var entries=nativeAttributes.call(owner);
+      if(cached){cached.epoch=current;cached.entries=entries;}
+      else $apply($wmSet,mapEntryCache,[owner,{__proto__:null,epoch:current,entries:entries}]);
+      return entries;
+    }
+    function mapEntries(map){return cachedOwnerAttributes(mapOwner(map));}
     function mapIndex(value){return Number(value)>>>0;}
     var mapMethods={
       item(index){return mapEntries(this)[mapIndex(index)]||null;},
@@ -7066,7 +7229,7 @@ Object.defineProperty(__ns.DOMException,Symbol.hasInstance,{value:function(value
         case 'delete': return attribute ? false : undefined;
       }
     }
-    Object.defineProperty(elementProto,'attributes',{get:__ns.makeNativeFunction(function(){getTag.call(this);var owner=this,map=$call($wmGet,mapsByElement,owner);if(map)return map;map=namedFactory(namedMapProto,function(operation,key,value){var entries=nativeAttributes.call(owner),index=/^(0|[1-9]\d*)$/.test(key)?Number(key):null,attribute=index===null?Array.from(entries).find(function(entry){return entry.name===key;}):entries[index];return namedAttrsOp(operation,attribute,entries,index);},true);$c.set(mapRecords,map,owner);if(collectionSet)collectionSet(map,{kind:'NamedNodeMap',owner:owner});$c.set(mapsByElement,owner,map);return map;},'get attributes',0),enumerable:true,configurable:true});
+    Object.defineProperty(elementProto,'attributes',{get:__ns.makeNativeFunction(function(){getTag.call(this);var owner=this,map=$call($wmGet,mapsByElement,owner);if(map)return map;map=namedFactory(namedMapProto,function(operation,key,value){var entries=cachedOwnerAttributes(owner),index=/^(0|[1-9]\d*)$/.test(key)?Number(key):null,attribute=index===null?Array.from(entries).find(function(entry){return entry.name===key;}):entries[index];return namedAttrsOp(operation,attribute,entries,index);},true);$c.set(mapRecords,map,owner);if(collectionSet)collectionSet(map,{kind:'NamedNodeMap',owner:owner});$c.set(mapsByElement,owner,map);return map;},'get attributes',0),enumerable:true,configurable:true});
     var isShadowRoot=__ns.domAccessor('__isShadowRoot',false,'Node');
     var probe=d.createElement('div');
     var fragmentQuery=Object.getOwnPropertyDescriptor(probe,'__fragmentQuerySelector').value;
@@ -7532,7 +7695,9 @@ Object.defineProperty(__ns.DOMException,Symbol.hasInstance,{value:function(value
       } else name = projectNodeNameOther(obj, type);
       projectionSetPrototype(obj, prototypes[name]);
       projectionApply(projectionAdd, projected, [obj]);
-      for (var index = 0; index < nativeKeys.length; index++) { var key = nativeKeys[index]; if (projectionApply(projectionHasOwn, obj, [key])) delete obj[key]; }
+      if (projectionApply(projectionHasOwn, obj, ['nodeType']) || projectionApply(projectionHasOwn, obj, ['createTextNode'])) {
+        for (var index = 0; index < nativeKeys.length; index++) { var key = nativeKeys[index]; if (projectionApply(projectionHasOwn, obj, [key])) delete obj[key]; }
+      }
       return obj;
     };
     __ns.projectNativeNode(d);

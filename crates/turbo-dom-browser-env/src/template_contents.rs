@@ -411,7 +411,7 @@ pub(super) fn copy_contents<'s>(
                 // instructions only, which import always copies.
                 let copy = import_document_node(scope, owner, child, false).expect("importable");
                 let node = handle_of(scope, copy).expect("a wrapped copy");
-                with_tree_mut(|tree| tree.append_child(parent, node));
+                with_tree_mut_structural(&[node], |tree| tree.append_child(parent, node));
                 pending.push((child, copy, true));
             }
         } else {

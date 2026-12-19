@@ -99,7 +99,7 @@ pub(super) fn replay(
                     continue;
                 }
                 let object = if created.remove(&node) {
-                    let clone = with_tree_mut(|tree| clone_subtree(tree, node, false))
+                    let clone = with_tree_mut_no_ownership(|tree| clone_subtree(tree, node, false))
                         .expect("parser tree");
                     script_state::parsed(clone, true);
                     let object = wrap(scope, clone);
@@ -174,8 +174,9 @@ pub(super) fn replay(
                     replace_character_data(scope, text, length, 0, &units);
                     text
                 } else {
-                    let text = with_tree_mut(|tree| tree.create_text_node_utf16(&units))
-                        .expect("live destination tree");
+                    let text =
+                        with_tree_mut_no_ownership(|tree| tree.create_text_node_utf16(&units))
+                            .expect("live destination tree");
                     // Fresh text cannot form a cycle in an Element or DocumentFragment.
                     dom_mutations::insert(scope, parent, &[text], before, &[]);
                     text

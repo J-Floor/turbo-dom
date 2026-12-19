@@ -7,17 +7,65 @@ type AdoptedSource = (SourceKey, SourceValue, bool);
 pub(super) struct State {
     policy: Option<v8::Weak<v8::Function>>,
     base: String,
-    sources: HashMap<SourceKey, SourceValue>,
-    /// Keys whose current `sources` entry has already been compiled and installed on the
-    /// element's slot. Chrome 156 compiles an `on*` content-attribute body lazily (first
-    /// handler read, listener add or dispatch), so set-phase CSP and compile-phase CSP
-    /// each run their own `script-src-attr` hook — keeping the two apart requires knowing
-    /// which keys are still only recorded, not yet compiled (turbo-dom#380).
-    compiled: std::collections::HashSet<SourceKey>,
+    /// Per-node recorded inline `on*` handlers: `(attr_name, content_attr_source, compiled)`.
+    /// Keyed by `Handle` so `adoptNode` (`take_adopted_sources`) is O(|adopted|) rather than
+    /// scanning every handler in the document.
+    sources: rustc_hash::FxHashMap<Handle, Vec<(String, SourceValue, bool)>>,
     /// Compile errors of content-attribute handlers not yet read or dispatched to. Chrome
     /// compiles lazily and reports the error then; the eager compile keeps it until that
     /// point (turbo-dom#153).
     errors: HashMap<SourceKey, v8::Global<v8::Value>>,
+}
+impl State {
+    fn get_entry(&self, node: Handle, name: &str) -> Option<&(String, SourceValue, bool)> {
+        self.sources
+            .get(&node)?
+            .iter()
+            .find(|(entry_name, _, _)| entry_name == name)
+    }
+    fn set_entry(
+        &mut self,
+        node: Handle,
+        name: String,
+        value: SourceValue,
+        compiled: Option<bool>,
+    ) {
+        let entries = self.sources.entry(node).or_default();
+        if let Some((_, existing_value, existing_compiled)) = entries
+            .iter_mut()
+            .find(|(entry_name, _, _)| *entry_name == name)
+        {
+            *existing_value = value;
+            if let Some(flag) = compiled {
+                *existing_compiled = flag;
+            }
+        } else {
+            entries.push((name, value, compiled.unwrap_or(false)));
+        }
+    }
+    fn mark_compiled(&mut self, node: Handle, name: &str) {
+        if let Some(entries) = self.sources.get_mut(&node) {
+            if let Some((_, _, flag)) = entries
+                .iter_mut()
+                .find(|(entry_name, _, _)| entry_name == name)
+            {
+                *flag = true;
+                return;
+            }
+        }
+        self.sources
+            .entry(node)
+            .or_default()
+            .push((name.to_owned(), None, true));
+    }
+    fn remove_entry(&mut self, node: Handle, name: &str) {
+        if let Some(entries) = self.sources.get_mut(&node) {
+            entries.retain(|(entry_name, _, _)| entry_name != name);
+            if entries.is_empty() {
+                self.sources.remove(&node);
+            }
+        }
+    }
 }
 fn source(node: Handle, name: &str) -> Option<Vec<u16>> {
     with_tree(|tree| tree.get_attribute_utf16(node, name)).flatten()
@@ -31,8 +79,8 @@ pub(super) fn has_attribute_source(node: Handle, name: &str) -> bool {
     DOM.with(|dom| {
         dom.borrow().as_ref().is_some_and(|state| {
             matches!(
-                state.event_handlers.sources.get(&(node, name.to_owned())),
-                Some(Some(_))
+                state.event_handlers.get_entry(node, name),
+                Some((_, Some(_), _))
             )
         })
     })
@@ -54,8 +102,7 @@ pub(super) fn note(
             // invariant: natives run under the DomScope of an installed DOM
             .unwrap()
             .event_handlers
-            .sources
-            .insert((node, name), source);
+            .set_entry(node, name, source, None);
     });
 }
 fn prepare(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
@@ -126,10 +173,9 @@ pub(super) fn erase_for_document_open(nodes: &[Handle]) {
     .unwrap_or_default();
     DOM.with(|dom| {
         if let Some(dom) = dom.borrow_mut().as_mut() {
-            for (key, value) in sources {
-                dom.event_handlers.errors.remove(&key);
-                dom.event_handlers.compiled.insert(key.clone());
-                dom.event_handlers.sources.insert(key, value);
+            for ((node, name), value) in sources {
+                dom.event_handlers.errors.remove(&(node, name.clone()));
+                dom.event_handlers.set_entry(node, name, value, Some(true));
             }
         }
     });
@@ -143,9 +189,8 @@ pub(super) fn changed(scope: &mut v8::PinScope, node: Handle, name: &str) {
         let mut dom = dom.borrow_mut();
         // invariant: natives run under the DomScope of an installed DOM
         let state = &mut dom.as_mut().unwrap().event_handlers;
-        state.sources.remove(&(node, name.to_owned()));
+        state.remove_entry(node, name);
         state.errors.remove(&(node, name.to_owned()));
-        state.compiled.remove(&(node, name.to_owned()));
     });
     record_set_phase(scope, node, name);
 }
@@ -167,9 +212,8 @@ pub(super) fn record_set_phase(scope: &mut v8::PinScope, node: Handle, name: &st
         let state = &dom.as_ref().unwrap().event_handlers;
         (
             state
-                .sources
-                .get(&(node, name.to_owned()))
-                .is_some_and(|old| old == &source),
+                .get_entry(node, name)
+                .is_some_and(|(_, old, _)| old == &source),
             state.policy.clone(),
         )
     });
@@ -186,10 +230,7 @@ pub(super) fn record_set_phase(scope: &mut v8::PinScope, node: Handle, name: &st
         let mut dom = dom.borrow_mut();
         // invariant: natives run under the DomScope of an installed DOM
         let state = &mut dom.as_mut().unwrap().event_handlers;
-        state
-            .sources
-            .insert((node, name.to_owned()), source.clone());
-        state.compiled.remove(&(node, name.to_owned()));
+        state.set_entry(node, name.to_owned(), source.clone(), Some(false));
     });
     // Fire the set-phase CSP check. Return value is intentionally ignored here: the
     // compile phase runs its own check whose return value can still abort the compile.
@@ -243,12 +284,10 @@ pub(super) fn refresh(scope: &mut v8::PinScope, node: Handle, name: &str) {
         let dom = dom.borrow();
         // invariant: natives run under the DomScope of an installed DOM
         let state = &dom.as_ref().unwrap().event_handlers;
+        let entry = state.get_entry(node, name);
         (
-            state
-                .sources
-                .get(&(node, name.to_owned()))
-                .is_some_and(|old| old == &source),
-            state.compiled.contains(&(node, name.to_owned())),
+            entry.is_some_and(|(_, old, _)| old == &source),
+            entry.is_some_and(|(_, _, compiled)| *compiled),
             state.policy.clone(),
             state.base.clone(),
         )
@@ -273,8 +312,7 @@ pub(super) fn refresh(scope: &mut v8::PinScope, node: Handle, name: &str) {
             // invariant: natives run under the DomScope of an installed DOM
             .unwrap()
             .event_handlers
-            .sources
-            .insert((node, name.to_owned()), source.clone());
+            .set_entry(node, name.to_owned(), source.clone(), None);
     });
     // invariant: an installed DOM tree is in scope
     let root = with_tree(Tree::root).unwrap();
@@ -423,8 +461,7 @@ pub(super) fn refresh(scope: &mut v8::PinScope, node: Handle, name: &str) {
             .as_mut()
             .unwrap()
             .event_handlers
-            .compiled
-            .insert((node, name.to_owned()));
+            .mark_compiled(node, name);
     });
     install_slot(scope, element, key, value);
 }
@@ -463,8 +500,7 @@ pub(super) fn install(
         state.event_handlers = State {
             policy,
             base: base.to_owned(),
-            sources: HashMap::new(),
-            compiled: std::collections::HashSet::new(),
+            sources: rustc_hash::FxHashMap::default(),
             errors: HashMap::new(),
         };
         state.document_base.seed(&state.tree, base);
@@ -489,37 +525,37 @@ pub(super) fn install(
 /// Keep the native source marker with an adopted node. Losing this marker makes
 /// the destination's first refresh overwrite a previously assigned on* callback.
 pub(super) fn take_adopted_sources(mapping: &[(Handle, Handle)]) -> Vec<AdoptedSource> {
-    let mapping = mapping.iter().copied().collect::<HashMap<_, _>>();
+    if mapping.is_empty() {
+        return Vec::new();
+    }
     DOM.with(|dom| {
         let mut dom = dom.borrow_mut();
         // invariant: natives run under the DomScope of an installed DOM
         let state = &mut dom.as_mut().unwrap().event_handlers;
-        let keys = state
-            .sources
-            .keys()
-            .filter(|(node, _)| mapping.contains_key(node))
-            .cloned()
-            .collect::<Vec<_>>();
-        keys.into_iter()
-            .map(|key| {
-                // invariant: value produced by engine code, never page input
-                let value = state.sources.remove(&key).unwrap();
-                let was_compiled = state.compiled.remove(&key);
-                ((mapping[&key.0], key.1), value, was_compiled)
-            })
-            .collect()
+        if state.sources.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for &(old, new) in mapping {
+            if let Some(entries) = state.sources.remove(&old) {
+                for (name, value, was_compiled) in entries {
+                    out.push(((new, name), value, was_compiled));
+                }
+            }
+        }
+        out
     })
 }
 pub(super) fn restore_adopted_sources(sources: Vec<AdoptedSource>) {
+    if sources.is_empty() {
+        return;
+    }
     DOM.with(|dom| {
         let mut dom = dom.borrow_mut();
         // invariant: natives run under the DomScope of an installed DOM
         let state = &mut dom.as_mut().unwrap().event_handlers;
-        for (key, value, was_compiled) in sources {
-            state.sources.insert(key.clone(), value);
-            if was_compiled {
-                state.compiled.insert(key);
-            }
+        for ((node, name), value, was_compiled) in sources {
+            state.set_entry(node, name, value, Some(was_compiled));
         }
     });
 }
@@ -533,8 +569,7 @@ impl State {
     }
 
     pub(super) fn sweep_storage(&mut self, tree: &Tree) {
-        self.sources.retain(|(node, _), _| tree.is_live(*node));
-        self.compiled.retain(|(node, _)| tree.is_live(*node));
+        self.sources.retain(|node, _| tree.is_live(*node));
         self.errors.retain(|(node, _), _| tree.is_live(*node));
     }
 }
@@ -593,8 +628,7 @@ mod mutation_tests {
                 .as_mut()
                 .unwrap()
                 .event_handlers
-                .sources
-                .remove(&(node, "onclick".to_owned()));
+                .remove_entry(node, "onclick");
         });
         let source = v8::String::new(scope, "globalThis.calls=0;globalThis.assigned=()=>calls++;button.onclick=assigned;button.click();[button.onclick===assigned,calls].join()").unwrap();
         let result = v8::Script::compile(scope, source, None)
@@ -699,9 +733,13 @@ mod mutation_tests {
         let live_key = (live, "onclick".to_owned());
         let dead_key = (dead, "onclick".to_owned());
         let mut state = State::default();
-        for key in [&live_key, &dead_key] {
-            state.sources.insert(key.clone(), Some(vec![0xd800, 65]));
-            state.compiled.insert(key.clone());
+        for (node, key) in [(live, &live_key), (dead, &dead_key)] {
+            state.set_entry(
+                node,
+                "onclick".to_owned(),
+                Some(vec![0xd800, 65]),
+                Some(true),
+            );
             let error: v8::Local<v8::Value> = v8::Integer::new(scope, 7).into();
             state
                 .errors
@@ -709,13 +747,11 @@ mod mutation_tests {
         }
         state.sweep_storage(&tree);
         assert_eq!(
-            state.sources,
-            HashMap::from([(live_key.clone(), Some(vec![0xd800, 65]))])
+            state.get_entry(live, "onclick"),
+            Some(&("onclick".to_owned(), Some(vec![0xd800, 65]), true))
         );
-        assert_eq!(
-            state.compiled,
-            std::collections::HashSet::from([live_key.clone()])
-        );
+        assert_eq!(state.get_entry(dead, "onclick"), None);
+        assert_eq!(state.sources.len(), 1);
         assert_eq!(state.errors.len(), 1);
         let error = v8::Local::new(scope, state.errors.get(&live_key).unwrap());
         assert_eq!(error.int32_value(scope), Some(7));
