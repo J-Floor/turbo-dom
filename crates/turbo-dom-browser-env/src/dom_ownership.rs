@@ -137,15 +137,97 @@ pub(super) fn observe<'s>(
         composed == root,
     );
 }
-pub(super) fn reconcile_current(scope: &mut v8::PinScope) {
-    let Some((graph, roots, connected)) = DOM.with(|state| {
-        let state = state.borrow();
-        let state = state.as_ref()?;
+const MAX_INCREMENTAL_NODES: usize = 2048;
+
+fn composed_root(tree: &Tree, handle: Handle) -> Handle {
+    let mut node = handle;
+    while let Some(parent) = tree
+        .parent(node)
+        .or_else(|| tree.attribute_owner(node))
+        .or_else(|| tree.shadow_host(node))
+    {
+        #[cfg(test)]
+        WORK.with(|work| work.root_steps.set(work.root_steps.get() + 1));
+        node = parent;
+    }
+    node
+}
+
+enum ReconcilePlan {
+    Incremental {
+        graph: Graph,
+        dirty: Vec<(u32, u32, bool)>,
+    },
+    Full {
+        graph: Graph,
+        roots: rustc_hash::FxHashMap<u32, u32>,
+        connected: rustc_hash::FxHashSet<u32>,
+    },
+}
+
+pub(super) fn reconcile_current(scope: &mut v8::PinScope, gc_swept: bool) {
+    let Some(plan) = DOM.with(|state| {
+        let mut state = state.borrow_mut();
+        let state = state.as_mut()?;
         let graph = state.ownership.clone()?;
+        let full = state.ownership_full_reconcile;
+        let dirty_roots = std::mem::take(&mut state.ownership_dirty_roots);
+        state.ownership_full_reconcile = false;
         // The graph owns wrapper membership. The lookup cache can be pruned independently
         // by native storage collection, including while a graph wrapper is still alive.
         let mut membership = graph.borrow_mut();
-        membership.sweep();
+        if gc_swept {
+            membership.sweep();
+        }
+        if !full && !membership.has_fresh() {
+            let doc_root = state.tree.root();
+            let has_attrs = state.tree.has_attribute_nodes();
+            let mut dirty = Vec::new();
+            let mut stack = Vec::new();
+            let mut visited = 0usize;
+            let mut overflow = false;
+            for root_handle in dirty_roots {
+                let composed = composed_root(&state.tree, root_handle);
+                let target = composed.raw();
+                let is_connected = composed == doc_root;
+                stack.clear();
+                stack.push(root_handle);
+                while let Some(node) = stack.pop() {
+                    visited += 1;
+                    if visited > MAX_INCREMENTAL_NODES {
+                        overflow = true;
+                        break;
+                    }
+                    if membership.has_wrapper(node.raw()) {
+                        #[cfg(test)]
+                        WORK.with(|work| {
+                            work.wrappers_visited.set(work.wrappers_visited.get() + 1)
+                        });
+                        dirty.push((node.raw(), target, is_connected));
+                    }
+                    let mut child = state.tree.first_child(node);
+                    while let Some(c) = child {
+                        stack.push(c);
+                        child = state.tree.next_sibling(c);
+                    }
+                    if let Some(sr) = state.tree.shadow_root(node) {
+                        stack.push(sr);
+                    }
+                    if has_attrs {
+                        for &attr in state.tree.owned_attribute_nodes(node) {
+                            stack.push(attr);
+                        }
+                    }
+                }
+                if overflow {
+                    break;
+                }
+            }
+            if !overflow {
+                drop(membership);
+                return Some(ReconcilePlan::Incremental { graph, dirty });
+            }
+        }
         let size = membership.cached();
         let mut roots = rustc_hash::FxHashMap::with_capacity_and_hasher(size, Default::default());
         let mut connected =
@@ -191,19 +273,38 @@ pub(super) fn reconcile_current(scope: &mut v8::PinScope) {
             }
         }
         drop(membership);
-        Some((graph, roots, connected))
+        Some(ReconcilePlan::Full {
+            graph,
+            roots,
+            connected,
+        })
     }) else {
         return;
     };
-    let mut graph = graph.borrow_mut();
-    if !graph.document_alive() {
-        return;
+    match plan {
+        ReconcilePlan::Incremental { graph, dirty } => {
+            let mut graph = graph.borrow_mut();
+            if !graph.document_alive() {
+                return;
+            }
+            graph.reconcile_incremental(scope, &dirty);
+        }
+        ReconcilePlan::Full {
+            graph,
+            roots,
+            connected,
+        } => {
+            let mut graph = graph.borrow_mut();
+            if !graph.document_alive() {
+                return;
+            }
+            if graph.reconcile(scope, &connected).is_none() {
+                return;
+            }
+            // invariant: value produced by engine code, never page input
+            graph.reconcile_components(scope, |id| *roots.get(&id).unwrap());
+        }
     }
-    if graph.reconcile(scope, &connected).is_none() {
-        return;
-    }
-    // invariant: value produced by engine code, never page input
-    graph.reconcile_components(scope, |id| *roots.get(&id).unwrap());
 }
 
 /// Work counters for complexity tests (turbo-dom#112): wrappers walked by `reconcile_current`
@@ -236,14 +337,18 @@ pub(super) fn link_style<'s>(
     style.set_private(scope, key, node.into());
 }
 /// What `pin_callback_owners` did for one native call: how many owner documents it pinned
-/// (as Locals in the call's handle scope) and whether the call's wrappers were pinned for a
-/// deferred reconcile (see `reconcile_after_call`).
-pub(super) struct CallOwners {
+/// (as Locals in the call's handle scope), whether the call's wrappers are eligible for a
+/// deferred reconcile, and the stack-local wrapper handles to pin into `DEFERRED_PINS` only
+/// if a full reconcile is actually deferred (see `reconcile_after_call`).
+pub(super) struct CallOwners<'s> {
     documents: usize,
     deferrable: bool,
+    lazy_wrappers: [Option<v8::Local<'s, v8::Object>>; OWNER_SLOTS],
+    lazy_count: usize,
+    lazy_extra: Vec<v8::Local<'s, v8::Object>>,
 }
 #[cfg(test)]
-impl CallOwners {
+impl CallOwners<'_> {
     /// Owner documents this call pinned.
     pub(super) fn documents(&self) -> usize {
         self.documents
@@ -261,8 +366,19 @@ pub(super) fn pin_callback_owners<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     receiver: v8::Local<'s, v8::Object>,
     arguments: impl IntoIterator<Item = v8::Local<'s, v8::Value>>,
-) -> CallOwners {
-    pin_callback_owners_with_defer(scope, receiver, arguments, large_tree())
+) -> CallOwners<'s> {
+    pin_callback_owners_with_defer(scope, receiver, arguments, large_tree(), true)
+}
+
+/// Same document pinning as [`pin_callback_owners`], without eagerly creating `v8::Global`
+/// handles in `DEFERRED_PINS`: wrapper Locals stay in `CallOwners` on the stack and are
+/// promoted to `DEFERRED_PINS` only if `reconcile_after_call` actually defers a full reconcile.
+pub(super) fn pin_callback_owners_lazy<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    receiver: v8::Local<'s, v8::Object>,
+    arguments: impl IntoIterator<Item = v8::Local<'s, v8::Value>>,
+) -> CallOwners<'s> {
+    pin_callback_owners_with_defer(scope, receiver, arguments, large_tree(), false)
 }
 
 /// A read cannot move a wrapper between components, so it needs document pins
@@ -271,9 +387,9 @@ pub(super) fn pin_fast_read_owners<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     receiver: v8::Local<'s, v8::Object>,
     clean: bool,
-) -> CallOwners {
+) -> CallOwners<'s> {
     if clean {
-        pin_callback_owners_with_defer(scope, receiver, std::iter::empty(), false)
+        pin_callback_owners_with_defer(scope, receiver, std::iter::empty(), false, false)
     } else {
         pin_callback_owners(scope, receiver, std::iter::empty())
     }
@@ -284,11 +400,15 @@ fn pin_callback_owners_with_defer<'s>(
     receiver: v8::Local<'s, v8::Object>,
     arguments: impl IntoIterator<Item = v8::Local<'s, v8::Value>>,
     deferrable: bool,
-) -> CallOwners {
+    eager_pin_globals: bool,
+) -> CallOwners<'s> {
     let current = DOM_ID.with(|id| id.get());
     let mut seen = [current; OWNER_SLOTS];
     let mut distinct = 1;
     let mut documents = usize::from(pin_document(scope, current, current));
+    let mut lazy_wrappers = [None; OWNER_SLOTS];
+    let mut lazy_count = 0;
+    let mut lazy_extra = Vec::new();
     for value in std::iter::once(receiver.into()).chain(arguments) {
         let Ok(object) = v8::Local::<v8::Object>::try_from(value) else {
             continue;
@@ -297,7 +417,14 @@ fn pin_callback_owners_with_defer<'s>(
             continue;
         }
         if deferrable {
-            pin_until_reconciled(scope, object);
+            if eager_pin_globals {
+                pin_until_reconciled(scope, object);
+            } else if lazy_count < OWNER_SLOTS {
+                lazy_wrappers[lazy_count] = Some(object);
+                lazy_count += 1;
+            } else {
+                lazy_extra.push(object);
+            }
         }
         let Some(Some(owner)) = super::tagged_owner(scope, object) else {
             continue;
@@ -314,6 +441,9 @@ fn pin_callback_owners_with_defer<'s>(
     CallOwners {
         documents,
         deferrable,
+        lazy_wrappers,
+        lazy_count,
+        lazy_extra,
     }
 }
 
@@ -349,6 +479,9 @@ const MAX_PINNED: usize = 4096;
 
 thread_local! {
     static DEFERRED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Conservative flag set whenever any parked DOM in `OTHER_DOMS` may have
+    /// `ownership_dirty == true`. Cleared once `reconcile_all` cleans `OTHER_DOMS`.
+    static OTHER_DOMS_MAYBE_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// Wrappers (receivers and arguments) of calls whose reconcile is deferred. A call can attach
     /// a node whose wrapper (and, through its component edges, the subtree it owns) only the
     /// pending reconcile would hand to the document; until then this keeps it strongly reachable,
@@ -356,6 +489,10 @@ thread_local! {
     /// React's fiber pointers). Deferral only ever delays releases, never an edge it needs.
     static DEFERRED_PINS: std::cell::RefCell<Vec<v8::Global<v8::Object>>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(super) fn mark_other_doms_dirty() {
+    OTHER_DOMS_MAYBE_DIRTY.with(|flag| flag.set(true));
 }
 
 fn large_tree() -> bool {
@@ -378,18 +515,54 @@ pub(super) fn pin_until_reconciled(scope: &mut v8::PinScope, object: v8::Local<v
 }
 
 /// Epilogue of every mutating native call (`ownership_callback` / `ownership_setter`):
-/// reconcile now, or, on a large tree whose call wrappers `pin_callback_owners` pinned, once
-/// per `wrappers / DEFER_DIVISOR` calls. Hosts settle the rest at their event-loop turn
-/// (`browser_env::flush_ownership`); any full `reconcile_all` does too.
-pub(super) fn reconcile_after_call(scope: &mut v8::PinScope, owners: &CallOwners) {
-    let wrappers = DOM.with(|state| {
+/// skip when clean; reconcile incremental dirty subtrees immediately in O(moved nodes);
+/// or, on a large tree requiring a full reconcile, reconcile once per `wrappers / DEFER_DIVISOR`
+/// calls. Hosts settle the rest at their event-loop turn (`browser_env::flush_ownership`).
+pub(super) fn reconcile_after_call(scope: &mut v8::PinScope, owners: &CallOwners<'_>) {
+    if scope.is_execution_terminating() {
+        return;
+    }
+    let gc_dirty = GC_EPOCH.with(|epoch| SWEPT_EPOCH.with(|swept| epoch.get() != swept.get()));
+    let other_dirty = OTHER_DOMS_MAYBE_DIRTY.with(|flag| flag.get());
+    let has_pins = DEFERRED_PINS.with(|pins| !pins.borrow().is_empty());
+    let current = DOM.with(|state| {
         let state = state.borrow();
         let state = state.as_ref()?;
-        state.ownership_dirty.then_some(state.cache.len())
+        Some((
+            state.ownership_dirty,
+            state.ownership_full_reconcile,
+            state.cache.len(),
+        ))
     });
-    let Some(wrappers) = wrappers.filter(|n| owners.deferrable && *n > EAGER_WRAPPER_LIMIT) else {
-        return reconcile_all(scope);
+    let Some((dirty, full_reconcile, wrappers)) = current else {
+        if gc_dirty || other_dirty || has_pins {
+            reconcile_all(scope);
+        }
+        return;
     };
+    if !dirty && !gc_dirty && !other_dirty && !has_pins {
+        return;
+    }
+    if dirty && !full_reconcile && !gc_dirty && !other_dirty && !has_pins {
+        v8::scope!(let scope, scope);
+        reconcile_current(scope, false);
+        DOM.with(|state| {
+            if let Some(state) = state.borrow_mut().as_mut() {
+                state.ownership_dirty = false;
+            }
+        });
+        return;
+    }
+    if !dirty || !owners.deferrable || wrappers <= EAGER_WRAPPER_LIMIT {
+        return reconcile_all(scope);
+    }
+    for object in owners.lazy_wrappers[..owners.lazy_count]
+        .iter()
+        .flatten()
+        .chain(owners.lazy_extra.iter())
+    {
+        pin_until_reconciled(scope, *object);
+    }
     let pinned = DEFERRED_PINS.with(|pins| pins.borrow().len());
     let calls = DEFERRED_CALLS.with(|calls| {
         calls.set(calls.get() + 1);
@@ -480,7 +653,8 @@ pub(super) fn reconcile_all(scope: &mut v8::PinScope) {
     // long-lived handle scope and keep detached wrappers from being collected.
     v8::scope!(let scope, scope);
     let epoch = GC_EPOCH.with(|epoch| epoch.get());
-    if SWEPT_EPOCH.with(|swept| swept.replace(epoch)) != epoch {
+    let gc_swept = SWEPT_EPOCH.with(|swept| swept.replace(epoch)) != epoch;
+    if gc_swept {
         #[cfg(test)]
         WORK.with(|work| work.sweeps.set(work.sweeps.get() + 1));
         super::event_listeners::sweep_collected_listeners(scope);
@@ -488,14 +662,18 @@ pub(super) fn reconcile_all(scope: &mut v8::PinScope) {
         prune_collected_wrappers();
     }
     let current = DOM_ID.with(|id| id.get());
-    let mut owners = OTHER_DOMS.with(|states| {
-        states
-            .borrow()
-            .iter()
-            .filter(|(_, state)| state.dom.as_ref().is_some_and(|dom| dom.ownership_dirty))
-            .map(|(id, _)| *id)
-            .collect::<Vec<_>>()
-    });
+    let mut owners = if OTHER_DOMS_MAYBE_DIRTY.with(|flag| flag.get()) || gc_swept {
+        OTHER_DOMS.with(|states| {
+            states
+                .borrow()
+                .iter()
+                .filter(|(_, state)| state.dom.as_ref().is_some_and(|dom| dom.ownership_dirty))
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>()
+        })
+    } else {
+        Vec::new()
+    };
     if DOM.with(|state| {
         state
             .borrow()
@@ -506,13 +684,14 @@ pub(super) fn reconcile_all(scope: &mut v8::PinScope) {
     }
     for owner in owners {
         let _dom = DomScope::enter(owner);
-        reconcile_current(scope);
+        reconcile_current(scope, gc_swept);
         DOM.with(|state| {
             if let Some(state) = state.borrow_mut().as_mut() {
                 state.ownership_dirty = false;
             }
         });
     }
+    OTHER_DOMS_MAYBE_DIRTY.with(|flag| flag.set(false));
     // Ownership is exact again: release what deferred calls pinned (`reconcile_after_call`).
     DEFERRED_CALLS.with(|calls| calls.set(0));
     DEFERRED_PINS.with(|pins| {

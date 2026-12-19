@@ -153,6 +153,12 @@ fn shaping(kerning: &str, rendering: &str) -> CanvasShaping {
     }
 }
 
+thread_local! {
+    /// Cached default bundled font registry so `measureText` without `set_canvas_fonts` does
+    /// not rebuild/reparse bundled font faces on every call.
+    static BUNDLED_FONTS: FontRegistry = FontRegistry::new();
+}
+
 /// The run's metrics at the alphabetic baseline under `font` (an unparsable font measures
 /// as the default) and the other text attributes.
 fn measure(
@@ -162,23 +168,23 @@ fn measure(
     attributes: &TextAttributes,
 ) -> CanvasTextMetrics {
     let font = parse_font(font).unwrap_or_else(default_font);
-    let bundled;
-    let registry = if let Some(fonts) = fonts {
-        fonts
-    } else {
-        bundled = FontRegistry::new();
-        &bundled
-    };
     let families: Vec<&str> = font.families.iter().map(String::as_str).collect();
-    let face = registry
-        .select(&families, font.weight, font.italic)
-        .expect("turbo-dom-layout's bundled faces are always registered");
-    let options = CanvasTextOptions {
-        letter_spacing: spacing_px(&attributes.letter_spacing, face, font.size),
-        word_spacing: spacing_px(&attributes.word_spacing, face, font.size),
-        shaping: shaping(&attributes.kerning, &attributes.rendering),
+    let measure_with = |registry: &FontRegistry| {
+        let face = registry
+            .select(&families, font.weight, font.italic)
+            .expect("turbo-dom-layout's bundled faces are always registered");
+        let options = CanvasTextOptions {
+            letter_spacing: spacing_px(&attributes.letter_spacing, face, font.size),
+            word_spacing: spacing_px(&attributes.word_spacing, face, font.size),
+            shaping: shaping(&attributes.kerning, &attributes.rendering),
+        };
+        face.canvas_text_metrics_with(text, font.size, options)
     };
-    face.canvas_text_metrics_with(text, font.size, options)
+    if let Some(fonts) = fonts {
+        measure_with(fonts)
+    } else {
+        BUNDLED_FONTS.with(measure_with)
+    }
 }
 
 /// How far the `textAlign` anchor sits right of the run's start.
@@ -232,6 +238,12 @@ fn fields(m: &CanvasTextMetrics, align: &str, baseline: &str, direction: &str) -
     ]
 }
 
+thread_local! {
+    /// Bounded cache for repeated system-font `measureText` calls (e.g. table column sizing).
+    static MEASURE_CACHE: RefCell<rustc_hash::FxHashMap<(String, String, String, String, String, String), CanvasTextMetrics>> =
+        RefCell::new(rustc_hash::FxHashMap::default());
+}
+
 /// `__canvasMeasureTextNative(text, font, textAlign, textBaseline, direction,
 /// letterSpacing, wordSpacing, fontKerning, textRendering)`: the
 /// `TextMetrics` fields ([`fields`]) as an array.
@@ -245,21 +257,53 @@ pub(super) fn measure_text_native(
     let align = arg_str(scope, &args, 2);
     let baseline = arg_str(scope, &args, 3);
     let direction = arg_str(scope, &args, 4);
-    let number =
-        |scope: &mut v8::PinScope, i| args.get(i).number_value(scope).unwrap_or(0.0) as f32;
-    let attributes = TextAttributes {
-        letter_spacing: arg_str(scope, &args, 5),
-        word_spacing: arg_str(scope, &args, 6),
-        kerning: arg_str(scope, &args, 7),
-        rendering: arg_str(scope, &args, 8),
-    };
+    let letter_spacing = arg_str(scope, &args, 5);
+    let word_spacing = arg_str(scope, &args, 6);
+    let kerning = arg_str(scope, &args, 7);
+    let rendering = arg_str(scope, &args, 8);
     let fonts = scope.get_current_context().get_slot::<CanvasFonts>();
-    let metrics = measure(
-        fonts.as_deref().map(|fonts| &fonts.0),
-        &text,
-        &font,
-        &attributes,
-    );
+    let metrics = if fonts.is_none() {
+        let key = (
+            text.clone(),
+            font.clone(),
+            letter_spacing.clone(),
+            word_spacing.clone(),
+            kerning.clone(),
+            rendering.clone(),
+        );
+        if let Some(cached) = MEASURE_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+            cached
+        } else {
+            let attributes = TextAttributes {
+                letter_spacing,
+                word_spacing,
+                kerning,
+                rendering,
+            };
+            let measured = measure(None, &text, &font, &attributes);
+            MEASURE_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if cache.len() >= 512 {
+                    cache.clear();
+                }
+                cache.insert(key, measured.clone());
+            });
+            measured
+        }
+    } else {
+        let attributes = TextAttributes {
+            letter_spacing,
+            word_spacing,
+            kerning,
+            rendering,
+        };
+        measure(
+            fonts.as_deref().map(|fonts| &fonts.0),
+            &text,
+            &font,
+            &attributes,
+        )
+    };
     let values = fields(&metrics, &align, &baseline, &direction)
         .map(|value| v8::Number::new(scope, value).into());
     rv.set(v8::Array::new_with_elements(scope, &values).into());
