@@ -269,6 +269,16 @@ fn removing_inner(scope: &mut v8::PinScope, node: Handle, preserve_frames: bool)
     }
 }
 
+pub(super) fn has_non_editor_ranges(scope: &v8::PinScope) -> bool {
+    scope.get_slot::<Rc<Records>>().is_some_and(|records| {
+        records
+            .0
+            .borrow()
+            .iter()
+            .any(|entry| entry.editor.is_none() && !entry.record.is_empty())
+    })
+}
+
 pub(super) fn inserting(scope: &mut v8::PinScope, parent: Handle, index: usize, count: usize) {
     update(scope, Change::Insert, |container, offset, _| {
         (container == parent && offset > index).then_some((container, offset + count))

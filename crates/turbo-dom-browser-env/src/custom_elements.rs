@@ -903,7 +903,7 @@ fn element_state(
     };
     let _dom = DomScope::for_object(scope, node);
     if let Some(handle) = handle_of(scope, node) {
-        with_tree_mut(|tree| tree.set_custom_element_state(handle, state));
+        with_tree_mut_no_ownership(|tree| tree.set_custom_element_state(handle, state));
     }
 }
 fn bind_native<F>(scope: &mut v8::PinScope, global: v8::Local<v8::Object>, name: &str, callback: F)

@@ -303,7 +303,7 @@ pub(super) fn configure(scope: &mut v8::PinScope, root: v8::Local<v8::Object>, m
     let private = key(scope, "manual");
     let value = v8::Boolean::new(scope, manual);
     root.set_private(scope, private, value.into());
-    with_tree_mut(Tree::start_recording);
+    with_tree_mut_no_ownership(Tree::start_recording);
 }
 fn array<'s>(
     scope: &mut v8::PinScope<'s, '_>,

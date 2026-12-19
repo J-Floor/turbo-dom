@@ -297,7 +297,8 @@ pub fn adopt<'s>(
             document_stream::check_adoption(source_handle)?;
         }
         html_popover::attribute_node_change(scope, source_handle, None);
-        with_tree_mut(|tree| capture(tree, source_handle)).ok_or("Node tree unavailable")??
+        with_tree_mut_no_ownership(|tree| capture(tree, source_handle))
+            .ok_or("Node tree unavailable")??
     };
     let (source_parent, removed_focus) = {
         let _source = DomScope::for_object(scope, node);
@@ -330,8 +331,8 @@ pub fn adopt<'s>(
             if owner != target_id {
                 document_stream::check_adoption(handle)?;
             }
-            let source =
-                with_tree_mut(|tree| capture(tree, handle)).ok_or("Node tree unavailable")??;
+            let source = with_tree_mut_no_ownership(|tree| capture(tree, handle))
+                .ok_or("Node tree unavailable")??;
             Ok((owner, handle, source))
         })();
         match revalidated {
@@ -370,7 +371,7 @@ pub fn adopt<'s>(
         // These attributes/children are construction, not guest mutations. A
         // source-removal flush must not publish target wrappers before transfer.
         mutation_observers::quiet(scope, |_| {
-            with_tree_mut(|tree| materialize(tree, source, None, &mut mapping))
+            with_tree_mut_no_ownership(|tree| materialize(tree, source, None, &mut mapping))
                 .ok_or("Document tree unavailable")
         })?;
         mapping
@@ -412,15 +413,19 @@ pub fn adopt<'s>(
         });
         let listeners = LISTENERS.with(|listeners| {
             let mut listeners = listeners.borrow_mut();
+            if listeners.is_empty() || mapping.is_empty() {
+                return Vec::new();
+            }
+            let map: rustc_hash::FxHashMap<Handle, Handle> = mapping.iter().copied().collect();
             let keys = listeners
                 .keys()
-                .filter(|(handle, _)| mapping.iter().any(|(old, _)| old == handle))
+                .filter(|(handle, _)| map.contains_key(handle))
                 .cloned()
                 .collect::<Vec<_>>();
             keys.into_iter()
                 .map(|key| {
                     // invariant: value produced by engine code, never page input
-                    let new = mapping.iter().find(|(old, _)| old == &key.0).unwrap().1;
+                    let new = map[&key.0];
                     // invariant: value produced by engine code, never page input
                     let value = listeners.remove(&key).unwrap();
                     ((new, key.1), value)
@@ -434,7 +439,7 @@ pub fn adopt<'s>(
             }
         });
         let handlers = event_handlers::take_adopted_sources(&mapping);
-        let custom_states = with_tree_mut(|tree| {
+        let custom_states = with_tree_mut_no_ownership(|tree| {
             mapping
                 .iter()
                 .map(|(old, new)| {
@@ -446,7 +451,7 @@ pub fn adopt<'s>(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-        let checked_states = with_tree_mut(|tree| {
+        let checked_states = with_tree_mut_no_ownership(|tree| {
             mapping
                 .iter()
                 .filter_map(|(old, new)| {
@@ -475,7 +480,7 @@ pub fn adopt<'s>(
     };
     let _target = DomScope::for_object(scope, document);
     event_handlers::restore_adopted_sources(handlers);
-    with_tree_mut(|tree| {
+    with_tree_mut_no_ownership(|tree| {
         for (node, value) in checked_states {
             tree.set_form_property(
                 node,
@@ -559,7 +564,7 @@ fn detach_adopted_source(scope: &mut v8::PinScope, source_handle: Handle) {
     html_popover::disconnect(scope, source_handle, true);
     element_relations::attribute_node_changed(scope, source_handle);
     range_live::removing(scope, source_handle);
-    with_tree_mut(|tree| {
+    with_tree_mut_structural(&[source_handle], |tree| {
         if let Some(owner) = tree.attribute_owner(source_handle) {
             let _ = tree.remove_attribute_node(owner, source_handle);
         } else if let Some(parent) = tree.parent(source_handle) {
@@ -940,7 +945,9 @@ fn perform_move<'s>(
     })
     .unwrap_or(0);
     range_live::inserting(scope, handle, index, 1);
-    with_tree_mut(|tree| tree.insert_before(handle, moved_handle, reference));
+    with_tree_mut_structural(&[moved_handle], |tree| {
+        tree.insert_before(handle, moved_handle, reference)
+    });
     if let Some(snapshot) = snapshot {
         select_element::move_hook(scope, moved, "after", snapshot);
     }

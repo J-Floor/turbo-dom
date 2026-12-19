@@ -627,6 +627,7 @@ pub struct Tree {
     next_handle: u32,
     element_namespaces: FxHashMap<Handle, ElementNamespace>,
     attribute_nodes: FxHashMap<(Handle, Option<DomString>, DomString), Handle>,
+    attribute_nodes_by_owner: FxHashMap<Handle, Vec<Handle>>,
     attribute_units: FxHashMap<(Handle, Option<DomString>, DomString), Box<[u16]>>,
     // --- COW overlays (present only for mutated/created nodes) ---
     // Hybrid `Overlay<T>`: created nodes (dense handles) live in a `Vec`, sparse
@@ -848,6 +849,7 @@ impl Tree {
             next_handle: buf_len,
             element_namespaces: FxHashMap::default(),
             attribute_nodes: FxHashMap::default(),
+            attribute_nodes_by_owner: FxHashMap::default(),
             attribute_units: FxHashMap::default(),
             parent_ov: Overlay::new(buf_len),
             children_ov: Overlay::new(buf_len),
@@ -1439,6 +1441,16 @@ impl Tree {
             _ => None,
         }
     }
+    /// Whether any `Attr` node handle has been materialized on this tree.
+    pub fn has_attribute_nodes(&self) -> bool {
+        !self.attribute_nodes.is_empty()
+    }
+    /// Materialized `Attr` node handles currently owned by `owner` (O(1) lookup).
+    pub fn owned_attribute_nodes(&self, owner: Handle) -> &[Handle] {
+        self.attribute_nodes_by_owner
+            .get(&owner)
+            .map_or(&[], Vec::as_slice)
+    }
     pub fn attribute_node(
         &mut self,
         owner: Handle,
@@ -1472,6 +1484,10 @@ impl Tree {
             materialized: true,
         });
         self.attribute_nodes.insert(key, node);
+        self.attribute_nodes_by_owner
+            .entry(owner)
+            .or_default()
+            .push(node);
         Some(node)
     }
     /// Whether an Attr was materialized before a private native read.
@@ -1545,6 +1561,12 @@ impl Tree {
     fn detach_attribute_node(&mut self, owner: Handle, data: &NativeAttribute) {
         let key = (owner, data.ns.clone(), data.local.clone());
         if let Some(node) = self.attribute_nodes.remove(&key) {
+            if let Some(list) = self.attribute_nodes_by_owner.get_mut(&owner) {
+                list.retain(|&h| h != node);
+                if list.is_empty() {
+                    self.attribute_nodes_by_owner.remove(&owner);
+                }
+            }
             if let Some(units) = self.attribute_units.get(&key).cloned() {
                 self.attribute_units
                     .insert((node, data.ns.clone(), data.local.clone()), units);
@@ -1619,6 +1641,10 @@ impl Tree {
         }
         self.attribute_nodes
             .insert((owner, data.ns.clone(), data.local.clone()), node);
+        let list = self.attribute_nodes_by_owner.entry(owner).or_default();
+        if !list.contains(&node) {
+            list.push(node);
+        }
         Ok(replaced)
     }
     pub fn remove_attribute_node(

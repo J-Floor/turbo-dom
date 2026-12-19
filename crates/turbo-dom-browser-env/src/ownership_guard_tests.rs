@@ -18,7 +18,7 @@ fn subtree_ownership_maps_use_the_document_realm_after_foreign_calls() {
         wrap(scope, node);
         let scope = &mut v8::ContextScope::new(scope, foreign);
         with_tree_mut(|tree| tree.append_child(fragment, node));
-        dom_ownership::reconcile_current(scope);
+        dom_ownership::reconcile_current(scope, true);
         let name = v8::String::new(scope, "turbo-dom.ownership.component-owner").unwrap();
         let key = v8::Private::for_api(scope, Some(name));
         let component = fragment_object

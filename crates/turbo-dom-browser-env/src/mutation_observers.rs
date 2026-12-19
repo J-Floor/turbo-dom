@@ -3,9 +3,24 @@ use super::*;
 use std::rc::Rc;
 use turbo_dom_parser::rtdom::mutations::{MutationEvent, MutationRecord};
 
+const INTEREST_ATTRIBUTES: u8 = 1;
+const INTEREST_CHARACTER_DATA: u8 = 2;
+const INTEREST_CHILD_LIST: u8 = 4;
+
+fn record_interest_bit(record: &MutationRecord) -> u8 {
+    match record {
+        MutationRecord::Attributes { .. } => INTEREST_ATTRIBUTES,
+        MutationRecord::CharacterData { .. } => INTEREST_CHARACTER_DATA,
+        MutationRecord::ChildList { .. } => INTEREST_CHILD_LIST,
+    }
+}
+
 #[derive(Default)]
 struct Registry {
-    observers: RefCell<Vec<v8::Weak<v8::Object>>>,
+    /// Registered observers paired with their active interest bitmask
+    /// (`INTEREST_ATTRIBUTES | INTEREST_CHARACTER_DATA | INTEREST_CHILD_LIST`; `0` when
+    /// disconnected or idle).
+    observers: RefCell<Vec<(v8::Weak<v8::Object>, u8)>>,
     child_lists: RefCell<Vec<Rc<RefCell<child_lists::Accumulator>>>>,
     notification: RefCell<Option<v8::Weak<v8::Function>>>,
     order_key: RefCell<Option<v8::Global<v8::Private>>>,
@@ -24,12 +39,16 @@ thread_local! {
     static FAIL_ORDER_SET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(test)]
     static TERMINATE_ORDER_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HAS_CONSUMER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CHILD_LIST_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SUPPRESSED: RefCell<HashMap<u64, usize>> = RefCell::new(HashMap::new());
 }
 
 pub(super) struct IsolationState {
     enabled: bool,
     may_have_events: bool,
+    has_consumer: bool,
+    child_list_depth: usize,
     suppressed: HashMap<u64, usize>,
 }
 impl Default for IsolationState {
@@ -37,6 +56,8 @@ impl Default for IsolationState {
         Self {
             enabled: false,
             may_have_events: true,
+            has_consumer: false,
+            child_list_depth: 0,
             suppressed: HashMap::new(),
         }
     }
@@ -53,17 +74,23 @@ pub(super) fn take_isolation_state() -> IsolationState {
     IsolationState {
         enabled: ENABLED.with(|value| value.replace(false)),
         may_have_events: MAY_HAVE_EVENTS.with(|value| value.replace(true)),
+        has_consumer: HAS_CONSUMER.with(|value| value.replace(false)),
+        child_list_depth: CHILD_LIST_DEPTH.with(|value| value.replace(0)),
         suppressed: SUPPRESSED.with(|rows| std::mem::take(&mut *rows.borrow_mut())),
     }
 }
 pub(super) fn put_isolation_state(state: IsolationState) {
     ENABLED.with(|value| value.set(state.enabled));
     MAY_HAVE_EVENTS.with(|value| value.set(state.may_have_events));
+    HAS_CONSUMER.with(|value| value.set(state.has_consumer));
+    CHILD_LIST_DEPTH.with(|value| value.set(state.child_list_depth));
     SUPPRESSED.with(|rows| *rows.borrow_mut() = state.suppressed);
 }
 pub(super) fn recording() -> bool {
     custom_elements::recording()
         || ENABLED.with(std::cell::Cell::get)
+        || HAS_CONSUMER.with(std::cell::Cell::get)
+        || CHILD_LIST_DEPTH.with(|d| d.get() != 0)
         || script_state::recording()
         || html_media::recording()
         || DOM.with(|state| {
@@ -339,7 +366,8 @@ fn child_list_mode<'s>(
                 .observers
                 .borrow()
                 .iter()
-                .filter_map(|weak| weak.to_local(scope))
+                .filter(|(_, mask)| (mask & INTEREST_CHILD_LIST) != 0)
+                .filter_map(|(weak, _)| weak.to_local(scope))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -348,12 +376,18 @@ fn child_list_mode<'s>(
     html_media::mutation(&native_event);
     let consumer = consumer(scope);
     let reactions = custom_elements::reactions_active(scope);
-    let skip = consumer.is_none()
-        && !reactions
-        && no_child_list_accumulator(scope)
-        && only_smil_observers(scope, &observers)
-        && smil_event_is_inert(&native_event);
-    let projected = if !skip && (!observers.is_empty() || reactions || consumer.is_some()) {
+    let skip = smil_fast_path(
+        scope,
+        consumer.is_none() && !reactions,
+        &observers,
+        &native_event,
+    );
+    let projected = if !skip
+        && (!observers.is_empty()
+            || CHILD_LIST_DEPTH.with(|d| d.get() != 0)
+            || reactions
+            || consumer.is_some())
+    {
         #[cfg(test)]
         PAYLOADS_BUILT.with(|built| built.set(built.get() + 1));
         let event = payload(scope, &native_event);
@@ -498,9 +532,9 @@ pub fn install_mutation_consumer(
         .set_private(scope, private, callback.into())
         .unwrap_or(false);
     if registered {
-        ENABLED.with(|enabled| enabled.set(true));
+        HAS_CONSUMER.with(|flag| flag.set(true));
         registry(scope);
-        with_tree_mut(Tree::start_recording);
+        with_tree_mut_no_ownership(Tree::start_recording);
     }
     registered
 }
@@ -624,6 +658,10 @@ fn deliver(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v
             }
             continue;
         };
+        if let Some(unschedule) = function(scope, observer, "unschedule") {
+            let receiver = v8::undefined(scope);
+            unschedule.call(scope, receiver.into(), &[]);
+        }
         #[cfg(test)]
         if TERMINATE_ORDER_READ.with(|flag| flag.replace(false)) {
             scope.terminate_execution();
@@ -802,6 +840,7 @@ fn native<'s>(
                 ("notify", 3),
                 ("captureChildList", 4),
                 ("transients", 5),
+                ("unschedule", 6),
             ] {
                 let private = key(scope, name);
                 object.set_private(scope, private, args.get(index));
@@ -809,7 +848,26 @@ fn native<'s>(
             registry(scope)
                 .observers
                 .borrow_mut()
-                .push(v8::Weak::new(scope, object));
+                .push((v8::Weak::new(scope, object), 0));
+        }
+        "interest" => {
+            let mask = args.get(2).uint32_value(scope).unwrap_or(0) as u8;
+            let reg = registry(scope);
+            let mut observers = reg.observers.borrow_mut();
+            let mut any_active = false;
+            observers.retain_mut(|(weak, entry_mask)| {
+                let Some(local) = weak.to_local(scope) else {
+                    return false;
+                };
+                if local == object {
+                    *entry_mask = mask;
+                }
+                if *entry_mask != 0 {
+                    any_active = true;
+                }
+                true
+            });
+            ENABLED.with(|enabled| enabled.set(any_active));
         }
         "smil" => {
             let private = key(scope, "smil-observer");
@@ -822,7 +880,7 @@ fn native<'s>(
         "recordTree" => {
             ENABLED.with(|enabled| enabled.set(true));
             let _owner = DomScope::for_object(scope, object);
-            with_tree_mut(Tree::start_recording);
+            with_tree_mut_no_ownership(Tree::start_recording);
         }
         "anchor" => {
             if let Ok(target) = v8::Local::<v8::Object>::try_from(args.get(2)) {
@@ -842,13 +900,14 @@ fn nodes<'s>(scope: &mut v8::PinScope<'s, '_>, handles: &[Handle]) -> v8::Local<
     v8::Array::new_with_elements(scope, &values)
 }
 
-fn payload<'s>(
+fn payload_base<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     event: &MutationEvent,
 ) -> v8::Local<'s, v8::Object> {
     let object = v8::Object::new(scope);
     let null = v8::null(scope);
     object.set_prototype(scope, null.into());
+    let is_child_list = matches!(event.record, MutationRecord::ChildList { .. });
     let kind = match event.record {
         MutationRecord::ChildList { .. } => "childList",
         MutationRecord::Attributes { .. } => "attributes",
@@ -859,23 +918,42 @@ fn payload<'s>(
     set_prop(scope, object, "type", kind.into());
     let target = wrap(scope, event.record.target());
     set_prop(scope, object, "target", target.into());
-    for (name, handles) in [
-        ("ancestors", event.inclusive_ancestors.as_slice()),
-        ("added", event.record.added()),
-        ("removed", event.record.removed()),
-    ] {
-        let values = nodes(scope, handles);
-        set_prop(scope, object, name, values.into());
-        if name == "added" {
-            set_prop(scope, object, "addedNodes", values.into());
+    let ancestors = nodes(scope, event.inclusive_ancestors.as_slice());
+    set_prop(scope, object, "ancestors", ancestors.into());
+    if is_child_list {
+        for (name, handles) in [
+            ("added", event.record.added()),
+            ("removed", event.record.removed()),
+        ] {
+            let values = if handles.is_empty() {
+                v8::Array::new(scope, 0)
+            } else {
+                nodes(scope, handles)
+            };
+            set_prop(scope, object, name, values.into());
+            if name == "added" {
+                set_prop(scope, object, "addedNodes", values.into());
+            } else {
+                set_prop(scope, object, "removedNodes", values.into());
+            }
         }
-        if name == "removed" {
-            set_prop(scope, object, "removedNodes", values.into());
-        }
+        let candidates = script_state::candidates(event);
+        let candidates = if candidates.is_empty() {
+            v8::Array::new(scope, 0)
+        } else {
+            nodes(scope, &candidates)
+        };
+        set_prop(scope, object, "scriptCandidates", candidates.into());
+    } else {
+        let empty_added = v8::Array::new(scope, 0);
+        set_prop(scope, object, "added", empty_added.into());
+        set_prop(scope, object, "addedNodes", empty_added.into());
+        let empty_removed = v8::Array::new(scope, 0);
+        set_prop(scope, object, "removed", empty_removed.into());
+        set_prop(scope, object, "removedNodes", empty_removed.into());
+        let empty_candidates = v8::Array::new(scope, 0);
+        set_prop(scope, object, "scriptCandidates", empty_candidates.into());
     }
-    let candidates = script_state::candidates(event);
-    let candidates = nodes(scope, &candidates);
-    set_prop(scope, object, "scriptCandidates", candidates.into());
     for (name, handle) in [
         ("previousSibling", event.previous_sibling),
         ("nextSibling", event.next_sibling),
@@ -883,6 +961,15 @@ fn payload<'s>(
         let value = handle.map_or_else(|| null.into(), |handle| wrap(scope, handle).into());
         set_prop(scope, object, name, value);
     }
+    object
+}
+
+fn payload<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    event: &MutationEvent,
+) -> v8::Local<'s, v8::Object> {
+    let object = payload_base(scope, event);
+    let null = v8::null(scope);
     for (name, value) in [
         ("attributeName", event.record.attribute_name()),
         ("attributeNamespace", event.attribute_namespace.as_deref()),
@@ -1007,32 +1094,51 @@ pub(super) fn flush(scope: &mut v8::PinScope) {
     if batches.is_empty() {
         return;
     }
-    let observers = scope
+    let observers: Vec<(v8::Local<v8::Object>, u8)> = scope
         .get_slot::<Rc<Registry>>()
         .cloned()
         .map(|registry| {
             let mut observers = registry.observers.borrow_mut();
-            observers.retain(|observer| !observer.is_empty());
+            let mut any_active = false;
+            observers.retain(|(observer, mask)| {
+                let alive = !observer.is_empty();
+                if alive && *mask != 0 {
+                    any_active = true;
+                }
+                alive
+            });
+            ENABLED.with(|enabled| enabled.set(any_active));
             observers
                 .iter()
-                .filter_map(|weak| weak.to_local(scope))
+                .filter(|(_, mask)| *mask != 0)
+                .filter_map(|(weak, mask)| weak.to_local(scope).map(|local| (local, *mask)))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    let any_interest = observers.iter().fold(0u8, |acc, (_, mask)| acc | *mask);
+    let observer_objects: Vec<v8::Local<v8::Object>> =
+        observers.iter().map(|(observer, _)| *observer).collect();
     for (id, events) in batches {
         let _owner = DomScope::enter(id);
         for native_event in events {
             shadow_slots::mutation(scope, &native_event.event);
             html_media::mutation(&native_event.event);
             let consumer = consumer(scope);
+            let kind_bit = record_interest_bit(&native_event.event.record);
             let reactions = custom_elements::reactions_active(scope);
-            let skip = consumer.is_none()
-                && !reactions
-                && no_child_list_accumulator(scope)
-                && only_smil_observers(scope, &observers)
-                && smil_event_is_inert(&native_event.event);
-            if !skip && (!observers.is_empty() || reactions || consumer.is_some()) {
-                deliver_event(scope, &native_event, &observers, consumer);
+            let wanted = (any_interest & kind_bit) != 0
+                || (kind_bit == INTEREST_CHILD_LIST && CHILD_LIST_DEPTH.with(|d| d.get() != 0))
+                || reactions
+                || consumer.is_some();
+            if wanted
+                && !smil_fast_path(
+                    scope,
+                    consumer.is_none() && !reactions,
+                    &observer_objects,
+                    &native_event.event,
+                )
+            {
+                deliver_event(scope, &native_event, &observers, kind_bit, consumer);
             }
             script_state::inactive_mutation(&native_event.event);
         }
@@ -1041,6 +1147,17 @@ pub(super) fn flush(scope: &mut v8::PinScope) {
 
 // Only the internal SMIL observer can take this fast path. Unknown/stale state,
 // removals, shadow trees and non-leaf insertions retain ordinary delivery.
+fn smil_fast_path(
+    scope: &mut v8::PinScope,
+    idle: bool,
+    observers: &[v8::Local<v8::Object>],
+    event: &MutationEvent,
+) -> bool {
+    idle && no_child_list_accumulator(scope)
+        && only_smil_observers(scope, observers)
+        && smil_event_is_inert(event)
+}
+
 fn no_child_list_accumulator(scope: &v8::PinScope) -> bool {
     scope
         .get_slot::<Rc<Registry>>()
@@ -1110,12 +1227,13 @@ fn smil_event_is_inert(event: &MutationEvent) -> bool {
 fn deliver_event(
     scope: &mut v8::PinScope,
     native_event: &turbo_dom_parser::rtdom::tree::Utf16MutationEvent,
-    observers: &[v8::Local<v8::Object>],
+    observers: &[(v8::Local<v8::Object>, u8)],
+    kind_bit: u8,
     consumer: Option<v8::Local<v8::Function>>,
 ) {
     #[cfg(test)]
     PAYLOADS_BUILT.with(|built| built.set(built.get() + 1));
-    let event = payload(scope, &native_event.event);
+    let event = payload_base(scope, &native_event.event);
     for (name, units) in [
         ("oldValue", &native_event.old_value),
         ("attributeName", &native_event.attribute_name),
@@ -1129,7 +1247,10 @@ fn deliver_event(
     }
     custom_elements::mutation(scope, event);
     let routed = child_lists::route(scope, event);
-    for observer in observers.iter().filter(|_| !routed) {
+    for (observer, mask) in observers
+        .iter()
+        .filter(|(_, mask)| !routed && (*mask & kind_bit) != 0)
+    {
         if let Some(queue) = function(scope, *observer, "queue") {
             let receiver = v8::undefined(scope);
             queue.call(scope, receiver.into(), &[event.into()]);
@@ -1149,5 +1270,7 @@ pub(super) fn install(scope: &mut v8::PinScope) {
 pub(super) fn clear(isolate: &mut v8::Isolate) {
     isolate.remove_slot::<Rc<Registry>>();
     let _ = ENABLED.try_with(|enabled| enabled.set(false));
+    let _ = HAS_CONSUMER.try_with(|flag| flag.set(false));
+    let _ = CHILD_LIST_DEPTH.try_with(|depth| depth.set(0));
     let _ = SUPPRESSED.try_with(|depths| depths.borrow_mut().clear());
 }

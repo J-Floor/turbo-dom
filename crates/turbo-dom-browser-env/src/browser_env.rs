@@ -624,6 +624,9 @@ struct DomState {
     top_layer_work_remaining: usize,
     /// shared element object template (internal_field_count = 2).
     el_template: v8::Global<v8::ObjectTemplate>,
+    /// bare element object template with 2 internal fields and no own methods/accessors,
+    /// used once node projection onto interface prototypes is installed.
+    bare_el_template: v8::Global<v8::ObjectTemplate>,
     shadow_modes: HashMap<Handle, String>,
     nonces: HashMap<Handle, Vec<u16>>,
     scripts: HashMap<Handle, ScriptState>,
@@ -646,6 +649,8 @@ struct DomState {
     browsing_context: bool,
     ownership: Option<dom_ownership::Graph>,
     ownership_dirty: bool,
+    ownership_full_reconcile: bool,
+    ownership_dirty_roots: Vec<Handle>,
     template_contents: template_contents::State,
     custom_elements_active: bool,
     form_submission_blocked: bool,
@@ -946,6 +951,9 @@ impl DomScope {
             #[cfg(all(test, feature = "host-internals"))]
             sampler_diagnostics::claim_scope_switched();
             let old = take_dom();
+            if old.dom.as_ref().is_some_and(|dom| dom.ownership_dirty) {
+                dom_ownership::mark_other_doms_dirty();
+            }
             let next = OTHER_DOMS.with(|d| {
                 let mut d = d.borrow_mut();
                 d.insert(previous, old);
@@ -967,6 +975,9 @@ impl Drop for DomScope {
             #[cfg(all(test, feature = "host-internals"))]
             sampler_diagnostics::claim_scope_switched();
             let saved = take_dom();
+            if saved.dom.as_ref().is_some_and(|dom| dom.ownership_dirty) {
+                dom_ownership::mark_other_doms_dirty();
+            }
             let previous = OTHER_DOMS.with(|d| {
                 let mut d = d.borrow_mut();
                 d.insert(current, saved);
@@ -1222,6 +1233,8 @@ fn parse_html_tree_with<'s>(
     };
     let template = build_el_template(scope);
     let template = v8::Global::new(scope, template);
+    let bare_template = build_bare_el_template(scope);
+    let bare_template = v8::Global::new(scope, bare_template);
     let document_base = document_base::State::initial(&tree);
     DOM.with(|dom| {
         *dom.borrow_mut() = Some(Box::new(DomState {
@@ -1239,6 +1252,7 @@ fn parse_html_tree_with<'s>(
             top_layer_order_reliable: true,
             top_layer_work_remaining: 65_536,
             el_template: template,
+            bare_el_template: bare_template,
             shadow_modes: HashMap::new(),
             basics_state: None,
             frame_identity: Default::default(),
@@ -1256,6 +1270,8 @@ fn parse_html_tree_with<'s>(
             browsing_context: false,
             ownership: None,
             ownership_dirty: true,
+            ownership_full_reconcile: true,
+            ownership_dirty_roots: Vec::new(),
             template_contents: Default::default(),
             custom_elements_active: false,
             form_submission_blocked: false,
@@ -1303,7 +1319,7 @@ pub fn create_document_element<'s>(
     }
     let xml = dom_implementation::is_xml_document(scope, document);
     let namespace = dom_implementation::default_element_namespace(scope, document);
-    let node = with_tree_mut(|tree| {
+    let node = with_tree_mut_no_ownership(|tree| {
         if xml {
             let namespace = if namespace.is_some() {
                 turbo_dom_parser::rtdom::tree::Namespace::Html
@@ -1429,8 +1445,8 @@ fn import_document_node_with_construction<'s>(
     if with_tree(|tree| tree.node_type_id(root)) != Some(9) {
         return Err("Illegal invocation");
     }
-    let node =
-        with_tree_mut(|tree| materialize(tree, snapshot)).ok_or("Document tree unavailable")?;
+    let node = with_tree_mut_no_ownership(|tree| materialize(tree, snapshot))
+        .ok_or("Document tree unavailable")?;
     let clone = wrap(scope, node);
     copy_control_state(scope, source_node, clone, deep);
     document_basics::copy_nonces(scope, source_node, clone, deep);
@@ -1847,8 +1863,17 @@ fn wrap_inner<'s>(scope: &mut v8::PinScope<'s, '_>, handle: Handle) -> v8::Local
         .map(|owner| dom_ownership::local(scope, owner))
         .unwrap_or_else(|| scope.get_current_context());
     let scope = &mut v8::ContextScope::new(scope, context);
+    let projector = current_node_projector(scope);
     // invariant: natives run under the DomScope of an installed DOM
-    let tmpl_g = DOM.with(|d| d.borrow().as_ref().unwrap().el_template.clone());
+    let tmpl_g = DOM.with(|d| {
+        let state = d.borrow();
+        let state = state.as_ref().unwrap();
+        if projector.is_some() {
+            state.bare_el_template.clone()
+        } else {
+            state.el_template.clone()
+        }
+    });
     let tmpl = dom_ownership::local(scope, &tmpl_g);
     termination_checkpoint(scope, "wrap:instance");
     let Some(obj) = tmpl.new_instance(scope) else {
@@ -1860,7 +1885,6 @@ fn wrap_inner<'s>(scope: &mut v8::PinScope<'s, '_>, handle: Handle) -> v8::Local
     obj.set_internal_field(0, h.into());
     let owner = owner_tag(scope, DOM_ID.with(|id| id.get()));
     obj.set_internal_field(1, owner.into());
-    let projector = current_node_projector(scope);
     // Raw bootstrap probes run before projection has been installed. Once it
     // exists, the captured projector supplies every interface without guest reads.
     if projector.is_none() {
@@ -2009,28 +2033,37 @@ fn string_or_range_error<'s>(
 fn with_tree<R>(f: impl FnOnce(&Tree) -> R) -> Option<R> {
     DOM.with(|d| d.borrow().as_ref().map(|s| f(&s.tree)))
 }
-fn with_tree_mut<R>(f: impl FnOnce(&mut Tree) -> R) -> Option<R> {
-    with_tree_mut_tracking(f, true)
-}
-
 /// CharacterData values cannot move wrappers between ownership components.
 /// Keep pending ownership work and the full mutation/observer lifecycle.
 fn set_character_data_units(node: Handle, units: &[u16]) -> Option<()> {
     let may_reparent =
         with_tree(|tree| !matches!(tree.node_type_id(node), 3 | 4 | 7 | 8)).unwrap_or(true);
-    with_tree_mut_tracking(
-        |tree| tree.set_text_content_utf16(node, units),
-        may_reparent,
-    )
+    let impact = if may_reparent {
+        OwnershipImpact::Full
+    } else {
+        OwnershipImpact::None
+    };
+    with_tree_mut_impact(impact, |tree| tree.set_text_content_utf16(node, units))
 }
 
 /// Only for detached leaf/empty-fragment allocation. `wrap` observes and places
 /// the new wrapper before projection; no existing wrapper changes component.
 fn with_tree_new_node(f: impl FnOnce(&mut Tree) -> Handle) -> Option<Handle> {
-    with_tree_mut_tracking(f, false)
+    with_tree_mut_impact(OwnershipImpact::None, f)
 }
 
-fn with_tree_mut_tracking<R>(f: impl FnOnce(&mut Tree) -> R, may_reparent: bool) -> Option<R> {
+const MAX_DIRTY_OWNERSHIP_ROOTS: usize = 64;
+
+enum OwnershipImpact<'a> {
+    None,
+    Subtrees(&'a [Handle]),
+    Full,
+}
+
+fn with_tree_mut_impact<R>(
+    impact: OwnershipImpact<'_>,
+    f: impl FnOnce(&mut Tree) -> R,
+) -> Option<R> {
     mutation_observers::may_queue_events();
     let recording = mutation_observers::recording();
     DOM.with(|d| {
@@ -2042,7 +2075,25 @@ fn with_tree_mut_tracking<R>(f: impl FnOnce(&mut Tree) -> R, may_reparent: bool)
             } else {
                 s.tree.stop_recording();
             }
-            s.ownership_dirty |= may_reparent;
+            match impact {
+                OwnershipImpact::None => {}
+                OwnershipImpact::Full => {
+                    s.ownership_dirty = true;
+                    s.ownership_full_reconcile = true;
+                    s.ownership_dirty_roots.clear();
+                }
+                OwnershipImpact::Subtrees(roots) => {
+                    s.ownership_dirty = true;
+                    if !s.ownership_full_reconcile {
+                        if s.ownership_dirty_roots.len() + roots.len() > MAX_DIRTY_OWNERSHIP_ROOTS {
+                            s.ownership_full_reconcile = true;
+                            s.ownership_dirty_roots.clear();
+                        } else {
+                            s.ownership_dirty_roots.extend_from_slice(roots);
+                        }
+                    }
+                }
+            }
             let result = f(&mut s.tree);
             s.document_base
                 .refresh(&s.tree, s.event_handlers.base_url(), false);
@@ -2050,6 +2101,41 @@ fn with_tree_mut_tracking<R>(f: impl FnOnce(&mut Tree) -> R, may_reparent: bool)
             result
         })
     })
+}
+
+fn with_tree_mut<R>(f: impl FnOnce(&mut Tree) -> R) -> Option<R> {
+    with_tree_mut_impact(OwnershipImpact::Full, f)
+}
+
+fn with_tree_mut_no_ownership<R>(f: impl FnOnce(&mut Tree) -> R) -> Option<R> {
+    with_tree_mut_impact(OwnershipImpact::None, f)
+}
+
+fn with_tree_mut_structural<R>(affected: &[Handle], f: impl FnOnce(&mut Tree) -> R) -> Option<R> {
+    if affected.is_empty() {
+        with_tree_mut_impact(OwnershipImpact::None, f)
+    } else {
+        with_tree_mut_impact(OwnershipImpact::Subtrees(affected), f)
+    }
+}
+
+/// Attribute removal only affects ownership if `owner` itself has materialized `Attr` node
+/// handles that might be detached by the removal.
+fn with_tree_mut_attr_remove<R>(owner: Handle, f: impl FnOnce(&mut Tree) -> R) -> Option<R> {
+    let attrs = with_tree(|t| {
+        let slice = t.owned_attribute_nodes(owner);
+        if slice.is_empty() {
+            Vec::new()
+        } else {
+            slice.to_vec()
+        }
+    })
+    .unwrap_or_default();
+    if attrs.is_empty() {
+        with_tree_mut_impact(OwnershipImpact::None, f)
+    } else {
+        with_tree_mut_impact(OwnershipImpact::Subtrees(&attrs), f)
+    }
 }
 
 /// Commit the native hover chain on the current document's tree (turbo-dom#597). This is a
@@ -2397,7 +2483,7 @@ fn el_attach_shadow(
         return;
     }
     // invariant: an installed DOM tree is in scope
-    let root = with_tree_mut(|tree| tree.attach_shadow(host)).unwrap();
+    let root = with_tree_mut_no_ownership(|tree| tree.attach_shadow(host)).unwrap();
     DOM.with(|state| {
         state
             .borrow_mut()
@@ -2543,7 +2629,7 @@ fn el_remove_child<'s>(
         return;
     };
     range_live::removing(scope, child);
-    with_tree_mut(|tree| tree.remove_child(parent, child));
+    with_tree_mut_structural(&[child], |tree| tree.remove_child(parent, child));
     form_checked_state::owner_changes();
     rv.set(args.get(0));
 }
@@ -2641,7 +2727,7 @@ fn el_split_text(
         return;
     }
     // Receiver recapture above proves this document live after offset coercion.
-    let new_h = with_tree_mut(|tree| tree.split_text_utf16(h, off))
+    let new_h = with_tree_mut_no_ownership(|tree| tree.split_text_utf16(h, off))
         .expect("validated Text owns an installed document");
     range_live::splitting(scope, h, new_h, off);
     let node = wrap(scope, new_h);
@@ -3312,7 +3398,7 @@ fn el_insert_adjacent_html<'s>(
     .flatten();
     // These nodes are freshly parsed, so they cannot contain an existing ancestor.
     let mark = custom_elements::event_mark(scope);
-    with_tree_mut(|tree| tree.insert_adjacent_html_utf16(target, &position, &html));
+    with_tree_mut_no_ownership(|tree| tree.insert_adjacent_html_utf16(target, &position, &html));
     if let Some((parent, _, _)) = location {
         let object = wrap(scope, parent);
         template_contents::realize(scope, object);
@@ -3381,7 +3467,7 @@ fn el_toggle_attribute<'s>(
     if name == "popover" && previous && force != Some(true) {
         html_popover::attribute_change(scope, h, None);
     }
-    let present = with_tree_mut(|t| {
+    let present = with_tree_mut_attr_remove(h, |t| {
         let present = t.get_attribute_units(h, &units).is_some();
         let want = force.unwrap_or(!present);
         if want && !present {
@@ -3618,7 +3704,7 @@ fn el_set_attribute_ns<'s, 'i>(
     if namespace.is_none() && qualified == "popover".encode_utf16().collect::<Vec<_>>() {
         html_popover::attribute_change(scope, node, Some(&value));
     }
-    with_tree_mut(|tree| {
+    with_tree_mut_no_ownership(|tree| {
         tree.set_attribute_ns_units(node, namespace.as_deref(), &qualified, &units)
     });
     let qualified = String::from_utf16_lossy(&qualified);
@@ -3659,7 +3745,9 @@ fn el_remove_attribute_ns<'s, 'i>(
             .is_some()
     })
     .unwrap_or(false);
-    with_tree_mut(|tree| tree.remove_attribute_ns_units(node, namespace.as_deref(), &local));
+    with_tree_mut_attr_remove(node, |tree| {
+        tree.remove_attribute_ns_units(node, namespace.as_deref(), &local)
+    });
     let local = String::from_utf16_lossy(&local);
     if namespace.is_none() {
         event_handlers::changed(scope, node, &local);
@@ -3748,7 +3836,7 @@ fn el_set_attribute<'s>(
     if key == "popover" {
         html_popover::attribute_change(scope, h, Some(&value));
     }
-    with_tree_mut(|t| t.set_attribute_units(h, &name, &units));
+    with_tree_mut_no_ownership(|t| t.set_attribute_units(h, &name, &units));
     event_handlers::changed(scope, h, &key);
     if image_data::qualified_dimension_mutation(h, &name) {
         element_relations::attribute_changed(scope, args.this(), &key);
@@ -3875,7 +3963,7 @@ fn el_get_attribute_node<'s, 'i>(
     }
     let data = with_tree(|tree| tree.attribute_by_qualified_units(owner, &name)).flatten();
     let node = data.and_then(|data| {
-        with_tree_mut(|tree| {
+        with_tree_mut_no_ownership(|tree| {
             tree.attribute_node_units(owner, data.namespace.as_deref(), &data.local_name)
         })
         .flatten()
@@ -3900,8 +3988,10 @@ fn el_get_attribute_node_ns<'s, 'i>(
     let Some(local) = dom_units(scope, args.get(1)) else {
         return;
     };
-    let node = with_tree_mut(|tree| tree.attribute_node_units(owner, namespace.as_deref(), &local))
-        .flatten();
+    let node = with_tree_mut_no_ownership(|tree| {
+        tree.attribute_node_units(owner, namespace.as_deref(), &local)
+    })
+    .flatten();
     rv.set(wrap_opt(scope, node));
 }
 fn el_set_attribute_node<'s, 'i>(
@@ -3963,7 +4053,9 @@ fn el_set_attribute_node<'s, 'i>(
     {
         html_popover::attribute_change(scope, owner, Some(&value));
     }
-    match with_tree_mut(|tree| tree.set_attribute_node(owner, node)) {
+    let mut affected = with_tree(|t| t.owned_attribute_nodes(owner).to_vec()).unwrap_or_default();
+    affected.push(node);
+    match with_tree_mut_structural(&affected, |tree| tree.set_attribute_node(owner, node)) {
         Some(Ok(replaced)) => {
             sync_attr_nonce(scope, args.this(), node);
             if let Some(name) = with_tree(|tree| {
@@ -4047,7 +4139,7 @@ fn el_remove_attribute_node<'s, 'i>(
             .is_some_and(|data| data.namespace.is_none() && data.local_name == "style")
     })
     .unwrap_or(false);
-    match with_tree_mut(|tree| tree.remove_attribute_node(owner, node)) {
+    match with_tree_mut_structural(&[node], |tree| tree.remove_attribute_node(owner, node)) {
         Some(Ok(_)) => {
             if let Some(name) = &aria_name {
                 element_relations::attribute_changed(scope, args.this(), name);
@@ -4182,7 +4274,7 @@ fn set_attr_value<'s, 'i, T>(
         return;
     };
     html_popover::attribute_node_change(scope, node, Some(&String::from_utf16_lossy(&value)));
-    with_tree_mut(|tree| tree.set_attribute_value_utf16(node, &value));
+    with_tree_mut_no_ownership(|tree| tree.set_attribute_value_utf16(node, &value));
     if let Some(owner) = with_tree(|tree| tree.attribute_owner(node)).flatten() {
         let owner = wrap(scope, owner);
         sync_attr_nonce(scope, owner, node);
@@ -4350,7 +4442,7 @@ fn el_remove_attribute<'s>(
     }
     let existed = with_tree(|tree| tree.get_attribute_units(h, &name).is_some()).unwrap_or(false)
         && image_data::qualified_dimension_mutation(h, &name);
-    with_tree_mut(|t| {
+    with_tree_mut_attr_remove(h, |t| {
         t.remove_attribute_units(h, &name);
     });
     event_handlers::changed(scope, h, &lower);
@@ -5797,7 +5889,7 @@ fn el_remove_self<'s>(
         }
         let p = current_parent.expect("revalidated parent");
         range_live::removing(scope, h);
-        with_tree_mut(|t| t.remove_child(p, h));
+        with_tree_mut_structural(&[h], |t| t.remove_child(p, h));
         form_checked_state::owner_changes();
     }
 }
@@ -6076,7 +6168,7 @@ fn el_clone_node<'s>(
         }
         return;
     }
-    if let Some(new_h) = with_tree_mut(|t| clone_subtree(t, h, deep)) {
+    if let Some(new_h) = with_tree_mut_no_ownership(|t| clone_subtree(t, h, deep)) {
         document_basics::clone_nonces(h, new_h, deep);
         let source = wrap(scope, h);
         let clone = wrap(scope, new_h);
@@ -6125,7 +6217,7 @@ fn get_attributes(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let (_dom, h) = enter_holder(scope, &args);
-    let attrs = with_tree_mut(|tree| {
+    let attrs = with_tree_mut_no_ownership(|tree| {
         let records = tree.attributes_units(h);
         records
             .into_iter()
@@ -6624,12 +6716,16 @@ fn set_text_content<'s>(
     let _current_owner = DomScope::for_object(scope, args.holder());
     let h = handle_of(scope, args.holder()).expect("retained text target");
     html_popover::attribute_node_change(scope, h, Some(&txt));
-    if with_tree(|tree| matches!(tree.node_type_id(h), 3 | 4 | 7 | 8)).unwrap_or(false) {
+    let is_char_data =
+        with_tree(|tree| matches!(tree.node_type_id(h), 3 | 4 | 7 | 8)).unwrap_or(false);
+    if is_char_data {
         range_live::replacing_data(scope, h, 0, character_units(h).len(), units.len());
+        with_tree_mut_no_ownership(|t| t.set_text_content_utf16(h, &units));
     } else {
+        let old_children = with_tree(|tree| tree.children(h)).unwrap_or_default();
         range_live::replacing_children(scope, h);
+        with_tree_mut_structural(&old_children, |t| t.set_text_content_utf16(h, &units));
     }
-    set_character_data_units(h, &units);
     element_relations::attribute_node_changed(scope, h);
     css_policy::invalidate_sheet(h);
 }
@@ -6658,7 +6754,7 @@ fn set_id(
     let Some(v) = dom_units(scope, value) else {
         return;
     };
-    with_tree_mut(|t| t.set_attribute_utf16(h, "id", &v));
+    with_tree_mut_no_ownership(|t| t.set_attribute_utf16(h, "id", &v));
     let node = wrap(scope, h);
     element_relations::attribute_changed(scope, node, "id");
 }
@@ -6687,7 +6783,7 @@ fn set_class_name(
     let Some(v) = dom_units(scope, value) else {
         return;
     };
-    with_tree_mut(|t| t.set_attribute_utf16(h, "class", &v));
+    with_tree_mut_no_ownership(|t| t.set_attribute_utf16(h, "class", &v));
 }
 
 // `element.contentEditable` IDL property — reflects the `contenteditable` content attribute as the
@@ -8431,7 +8527,7 @@ fn form_checked_native(
         form_checked_state::set(handle, value);
     }
     if operation == 2 {
-        with_tree_mut(|tree| tree.clear_form_property(handle, prop));
+        with_tree_mut_no_ownership(|tree| tree.clear_form_property(handle, prop));
         form_checked_state::group(handle);
     }
     if operation == 4 {
@@ -9346,7 +9442,7 @@ fn ownership_callback<'s, 'i, F>(
     let _diagnostic = sampler_diagnostics::callback(scope, std::any::type_name::<F>());
     // Source documents can lose their last node edge during adoption. Keep
     // their actual wrappers/realms alive through private record projection.
-    let owners = dom_ownership::pin_callback_owners(
+    let owners = dom_ownership::pin_callback_owners_lazy(
         scope,
         args.this(),
         (0..args.length()).map(|index| args.get(index)),
@@ -9526,7 +9622,7 @@ fn ownership_setter<'s, 'i, S>(
     crate::native_entry_profile::record(|| format!("setter:{}", std::any::type_name::<S>()));
     let caught = std::pin::pin!(v8::TryCatch::new(scope));
     let scope = &mut caught.init();
-    let owners = dom_ownership::pin_callback_owners(scope, args.holder(), [value]);
+    let owners = dom_ownership::pin_callback_owners_lazy(scope, args.holder(), [value]);
     termination_checkpoint(scope, "setter:pinned");
     if scope.has_terminated() {
         scope.rethrow();
@@ -9593,6 +9689,27 @@ fn tmpl_accessor<S>(
         ext!(AccessorNameGetterCallback, g),
         ext!(AccessorNameSetterCallback, ownership_setter::<S>),
     );
+}
+
+/// Build a bare element template with only the 2 native internal fields and handlers,
+/// used once JS prototype projection is installed so nodes stay in fast hidden-class mode.
+fn build_bare_el_template<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> v8::Local<'s, v8::ObjectTemplate> {
+    let tmpl = v8::ObjectTemplate::new(scope);
+    tmpl.set_internal_field_count(2);
+    let handler = v8::NamedPropertyHandlerConfiguration::new()
+        .getter(ext!(NamedPropertyGetterCallback, missing_getter))
+        .setter(ext!(NamedPropertySetterCallback, passthrough_setter))
+        .flags(
+            v8::PropertyHandlerFlags::NON_MASKING
+                | v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS,
+        );
+    if log_enabled() {
+        tmpl.set_named_property_handler(handler);
+    }
+    select_element::indexed_handler(tmpl);
+    tmpl
 }
 
 /// Build the shared element template (methods + accessors).
@@ -9910,13 +10027,349 @@ fn parse_css_string_mode(
     }
 }
 
+fn run_direct_setter<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    receiver: v8::Local<'s, v8::Object>,
+    value: v8::Local<'s, v8::Value>,
+    body: impl FnOnce(&mut v8::PinScope<'_, '_>, v8::Local<'_, v8::Value>),
+) {
+    let caught = std::pin::pin!(v8::TryCatch::new(scope));
+    let scope = &mut caught.init();
+    let owners = dom_ownership::pin_callback_owners_lazy(scope, receiver, [value]);
+    termination_checkpoint(scope, "setter:pinned");
+    if scope.has_terminated() {
+        scope.rethrow();
+        return;
+    }
+    if scope.is_execution_terminating() {
+        return;
+    }
+    let reactions = custom_elements::reactions(scope);
+    body(scope, value);
+    termination_checkpoint(scope, "setter:called");
+    if scope.has_terminated() {
+        scope.rethrow();
+        return;
+    }
+    if scope.is_execution_terminating() {
+        return;
+    }
+    let exception = scope.exception();
+    if exception.is_some() {
+        scope.reset();
+    }
+    mutation_observers::flush(scope);
+    html_media::flush(scope);
+    reactions.flush(scope);
+    termination_checkpoint(scope, "setter:flushed");
+    if scope.has_terminated() || scope.is_execution_terminating() {
+        scope.rethrow();
+        return;
+    }
+    dom_ownership::reconcile_after_call(scope, &owners);
+    termination_checkpoint(scope, "setter:reconciled");
+    if scope.has_terminated() {
+        scope.rethrow();
+        return;
+    }
+    if let Some(exception) = exception {
+        scope.throw_exception(exception);
+        scope.rethrow();
+    }
+}
+
+fn dispatch_direct_getter(
+    scope: &mut v8::PinScope,
+    handle: Handle,
+    kind: u8,
+    property: &str,
+    rv: &mut v8::ReturnValue,
+) -> bool {
+    match property {
+        "parentNode" => {
+            let found = with_tree(|t| t.parent(handle)).flatten();
+            rv.set(wrap_opt(scope, found));
+            true
+        }
+        "parentElement" => {
+            let found =
+                with_tree(|t| t.parent(handle).filter(|&p| t.node_type_id(p) == 1)).flatten();
+            rv.set(wrap_opt(scope, found));
+            true
+        }
+        "firstChild" => {
+            let found = with_tree(|t| t.first_child(handle)).flatten();
+            rv.set(wrap_opt(scope, found));
+            true
+        }
+        "nextSibling" => {
+            let found = with_tree(|t| t.next_sibling(handle)).flatten();
+            rv.set(wrap_opt(scope, found));
+            true
+        }
+        "firstElementChild" => {
+            let found = with_tree(|t| {
+                NodeRef::new(t, handle)
+                    .first_element_child()
+                    .map(|x| x.handle())
+            })
+            .flatten();
+            rv.set(wrap_opt(scope, found));
+            true
+        }
+        "isConnected" => {
+            let c = with_tree(|t| is_connected(t, handle)).unwrap_or(false);
+            rv.set(v8::Boolean::new(scope, c).into());
+            true
+        }
+        "ownerDocument" => {
+            if kind == 9 {
+                rv.set_null();
+            } else if let Some(root) = with_tree(|t| t.root()) {
+                let doc = wrap(scope, root);
+                rv.set(doc.into());
+            }
+            true
+        }
+        "localName" => {
+            match with_tree(|t| t.local_name_utf16(handle)).flatten() {
+                Some(ln) => rv.set(unit_string(scope, &ln).into()),
+                None => rv.set(v8::null(scope).into()),
+            }
+            true
+        }
+        "nodeName" => {
+            if let Some(units) = with_tree(|tree| match kind {
+                1 => tree.tag_name_utf16(handle),
+                2 => tree.qualified_name_utf16(handle),
+                7 => tree.processing_instruction_target_utf16(handle),
+                10 => tree.doctype_name_utf16(handle),
+                _ => None,
+            })
+            .flatten()
+            {
+                rv.set(unit_string(scope, &units).into());
+                return true;
+            }
+            let name = match kind {
+                3 => "#text",
+                4 => "#cdata-section",
+                8 => "#comment",
+                9 => "#document",
+                11 => "#document-fragment",
+                other => unreachable!("node type {other} has a UTF-16 name"),
+            };
+            rv.set(v8::String::new(scope, name).unwrap().into());
+            true
+        }
+        "namespaceURI" => {
+            match with_tree(|tree| tree.namespace_uri_utf16(handle)).flatten() {
+                Some(ns) => rv.set(unit_string(scope, &ns).into()),
+                None => rv.set(v8::null(scope).into()),
+            }
+            true
+        }
+        "prefix" => {
+            match with_tree(|tree| tree.prefix_utf16(handle)).flatten() {
+                Some(prefix) => rv.set(unit_string(scope, &prefix).into()),
+                None => rv.set(v8::null(scope).into()),
+            }
+            true
+        }
+        "shadowRoot" => {
+            let root = with_tree(|tree| tree.shadow_root(handle))
+                .flatten()
+                .filter(|root| {
+                    DOM.with(|state| {
+                        state
+                            .borrow()
+                            .as_ref()
+                            .and_then(|state| state.shadow_modes.get(root))
+                            .is_some_and(|mode| mode == "open")
+                    })
+                });
+            rv.set(wrap_opt(scope, root));
+            true
+        }
+        "id" => {
+            let id = with_tree(|t| t.get_attribute_utf16(handle, "id"))
+                .flatten()
+                .unwrap_or_default();
+            rv.set(unit_string(scope, &id).into());
+            true
+        }
+        "className" => {
+            let c = with_tree(|t| t.get_attribute_utf16(handle, "class"))
+                .flatten()
+                .unwrap_or_default();
+            rv.set(unit_string(scope, &c).into());
+            true
+        }
+        "data" | "nodeValue" => {
+            if matches!(kind, 2 | 3 | 4 | 7 | 8) {
+                let data = with_tree(|t| t.node_value_utf16(handle))
+                    .flatten()
+                    .unwrap_or_default();
+                rv.set(unit_string(scope, &data).into());
+            } else {
+                rv.set(v8::null(scope).into());
+            }
+            true
+        }
+        "textContent" => {
+            if matches!(kind, 9 | 10) {
+                rv.set_null();
+            } else {
+                let txt = with_tree(|t| t.text_content_utf16(handle)).unwrap_or_default();
+                rv.set(unit_string(scope, &txt).into());
+            }
+            true
+        }
+        "children" => {
+            let kids: Vec<Handle> = with_tree(|t| {
+                t.children(handle)
+                    .into_iter()
+                    .filter(|&c| t.node_type_id(c) == 1)
+                    .collect()
+            })
+            .unwrap_or_default();
+            let arr = node_array(scope, kids);
+            rv.set(arr.into());
+            true
+        }
+        "childNodes" => {
+            let kids = with_tree(|t| t.children(handle)).unwrap_or_default();
+            let arr = node_array(scope, kids);
+            rv.set(arr.into());
+            true
+        }
+        "attributes" => {
+            let attrs = with_tree_mut_no_ownership(|tree| {
+                let records = tree.attributes_units(handle);
+                records
+                    .into_iter()
+                    .filter_map(|data| {
+                        tree.attribute_node_units(
+                            handle,
+                            data.namespace.as_deref(),
+                            &data.local_name,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+            let arr = node_array(scope, attrs);
+            rv.set(arr.into());
+            true
+        }
+        "style" => {
+            if let Some(object) = STYLE.with(|s| {
+                s.borrow()
+                    .get(&handle)
+                    .and_then(|weak| weak.to_local(scope))
+            }) {
+                rv.set(object.into());
+                return true;
+            }
+            let Some(namespace) = engine_namespace(scope) else {
+                return true;
+            };
+            let key = v8::String::new(scope, "makeInlineStyleDeclaration").unwrap();
+            let Some(factory) = namespace
+                .get(scope, key.into())
+                .and_then(|v| v.to_object(scope))
+                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+            else {
+                return true;
+            };
+            let node = wrap(scope, handle);
+            let Some(declaration) = factory
+                .call(scope, namespace.into(), &[node.into()])
+                .and_then(|v| v.to_object(scope))
+            else {
+                return true;
+            };
+            dom_ownership::link_style(scope, node, declaration);
+            let saved = v8::Weak::new(scope, declaration);
+            STYLE.with(|s| {
+                s.borrow_mut().insert(handle, saved);
+            });
+            rv.set(declaration.into());
+            true
+        }
+        _ => false,
+    }
+}
+
+fn dispatch_direct_setter<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    receiver: v8::Local<'s, v8::Object>,
+    handle: Handle,
+    kind: u8,
+    property: &str,
+    value: v8::Local<'s, v8::Value>,
+) -> bool {
+    match property {
+        "className" => {
+            run_direct_setter(scope, receiver, value, |scope, value| {
+                if let Some(v) = dom_units(scope, value) {
+                    with_tree_mut_no_ownership(|t| t.set_attribute_utf16(handle, "class", &v));
+                }
+            });
+            true
+        }
+        "id" => {
+            run_direct_setter(scope, receiver, value, |scope, value| {
+                if let Some(v) = dom_units(scope, value) {
+                    with_tree_mut_no_ownership(|t| t.set_attribute_utf16(handle, "id", &v));
+                    let node = wrap(scope, handle);
+                    element_relations::attribute_changed(scope, node, "id");
+                }
+            });
+            true
+        }
+        "data" | "nodeValue" => {
+            let is_node_value = property == "nodeValue";
+            run_direct_setter(scope, receiver, value, |scope, value| {
+                if !matches!(kind, 2 | 3 | 4 | 7 | 8) {
+                    return;
+                }
+                let data = if value.is_null() && is_node_value {
+                    Vec::new()
+                } else {
+                    let Some(value) = value.to_string(scope) else {
+                        return;
+                    };
+                    dom_units(scope, value.into()).unwrap()
+                };
+                html_popover::attribute_node_change(
+                    scope,
+                    handle,
+                    Some(&String::from_utf16_lossy(&data)),
+                );
+                range_live::replacing_data(
+                    scope,
+                    handle,
+                    0,
+                    character_units(handle).len(),
+                    data.len(),
+                );
+                with_tree_mut_no_ownership(|t| t.set_text_content_utf16(handle, &data));
+                element_relations::attribute_node_changed(scope, handle);
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Register the native stylesheet grammar parser before running the JS bootstrap.
 // A projected prototype accessor must keep using the native tree, rather than
 // capturing the instance's initial descriptor value. The uncached view retains
 // the original ObjectTemplate callbacks without inheriting projected JS APIs.
-fn dom_accessor_dispatch(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
+fn dom_accessor_dispatch<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
     mut rv: v8::ReturnValue,
 ) {
     count_crossing();
@@ -10032,6 +10485,12 @@ fn dom_accessor_dispatch(
             rv.set(unit_string(scope, &tag).into());
             return;
         }
+    }
+    if !setter && dispatch_direct_getter(scope, handle, kind, property, &mut rv) {
+        return;
+    }
+    if setter && dispatch_direct_setter(scope, receiver, handle, kind, property, args.get(0)) {
+        return;
     }
     let pool_key = (
         DOM_ID.with(|id| id.get()),
@@ -11368,6 +11827,96 @@ fn computed_font_context<'s>(
     );
 }
 
+const COMPUTED_FLAG_MEDIA_CHILD: u32 = 1 << 0;
+const COMPUTED_FLAG_HAS_FULLSCREEN: u32 = 1 << 1;
+const COMPUTED_FLAG_HAS_HIDDEN: u32 = 1 << 2;
+const COMPUTED_FLAG_HAS_POPOVER: u32 = 1 << 3;
+const COMPUTED_FLAG_MEDIA_NEEDS_JS: u32 = 1 << 4;
+const COMPUTED_FLAG_IS_HTML: u32 = 1 << 5;
+const COMPUTED_FLAG_IS_SVG: u32 = 1 << 6;
+const COMPUTED_FLAG_IS_MATHML: u32 = 1 << 7;
+const COMPUTED_FLAG_IS_DIALOG: u32 = 1 << 8;
+
+fn computed_element_flags<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut result: v8::ReturnValue,
+) {
+    let Ok(element) = v8::Local::<v8::Object>::try_from(args.get(0)) else {
+        result.set_int32(COMPUTED_FLAG_MEDIA_NEEDS_JS as i32);
+        return;
+    };
+    let _owner = DomScope::for_object(scope, element);
+    let Some(handle) = handle_of(scope, element) else {
+        result.set_int32(COMPUTED_FLAG_MEDIA_NEEDS_JS as i32);
+        return;
+    };
+    let flags = with_tree(|tree| {
+        if !tree.is_live(handle) {
+            return COMPUTED_FLAG_MEDIA_NEEDS_JS;
+        }
+        let mut flags = 0u32;
+        match tree.namespace_id(handle) {
+            0 => {
+                flags |= COMPUTED_FLAG_IS_HTML;
+                if tree.local_name(handle) == Some("dialog") {
+                    flags |= COMPUTED_FLAG_IS_DIALOG;
+                }
+            }
+            1 => flags |= COMPUTED_FLAG_IS_SVG,
+            2 => flags |= COMPUTED_FLAG_IS_MATHML,
+            _ => {}
+        }
+        tree.for_each_attr_full(handle, |_, local, _| {
+            if local.eq_ignore_ascii_case("hidden") {
+                flags |= COMPUTED_FLAG_HAS_HIDDEN;
+            } else if local.eq_ignore_ascii_case("popover") {
+                flags |= COMPUTED_FLAG_HAS_POPOVER;
+            }
+        });
+        let mut cur = handle;
+        for _ in 0..256 {
+            let next = if tree.is_shadow_root(cur) {
+                match tree.shadow_host(cur) {
+                    Some(host) => host,
+                    None => break,
+                }
+            } else {
+                let Some(parent) = tree.parent(cur) else {
+                    break;
+                };
+                if tree.shadow_root(parent).is_some()
+                    || (tree.node_type_id(parent) == 1
+                        && tree.namespace_id(parent) == 0
+                        && tree.local_name(parent) == Some("slot"))
+                {
+                    flags |= COMPUTED_FLAG_MEDIA_NEEDS_JS;
+                    break;
+                }
+                tree.shadow_host(parent).unwrap_or(parent)
+            };
+            if tree.node_type_id(next) != 1 {
+                break;
+            }
+            if tree.namespace_id(next) == 0
+                && matches!(tree.local_name(next), Some("video" | "audio"))
+            {
+                flags |= COMPUTED_FLAG_MEDIA_CHILD;
+                break;
+            }
+            cur = next;
+        }
+        flags
+    })
+    .unwrap_or(COMPUTED_FLAG_MEDIA_NEEDS_JS);
+    let flags = if user_activation_gates::has_fullscreen() {
+        flags | COMPUTED_FLAG_HAS_FULLSCREEN
+    } else {
+        flags
+    };
+    result.set_int32(flags as i32);
+}
+
 pub fn register_css_parser(scope: &mut v8::PinScope) {
     let global = scope.get_current_context().global(scope);
     if let Some(namespace) = engine_namespace(scope) {
@@ -11381,6 +11930,12 @@ pub fn register_css_parser(scope: &mut v8::PinScope) {
         global,
         "__computedFontContext",
         computed_font_context,
+    );
+    bind_method(
+        scope,
+        global,
+        "__computedElementFlags",
+        computed_element_flags,
     );
     bind_method(
         scope,
@@ -12034,7 +12589,7 @@ fn computed_style_filter(
         });
     let _owner = DomScope::for_object(scope, node);
     if handle_of(scope, node).is_some() {
-        with_tree_mut(|tree| tree.set_style_filter(filter));
+        with_tree_mut_no_ownership(|tree| tree.set_style_filter(filter));
     }
 }
 
@@ -12059,7 +12614,7 @@ fn computed_style_touch(
         };
         let _owner = DomScope::for_object(scope, node);
         if let Some(handle) = handle_of(scope, node) {
-            with_tree_mut(|tree| tree.invalidate_style(handle, quiet));
+            with_tree_mut_no_ownership(|tree| tree.invalidate_style(handle, quiet));
         }
     }
 }
@@ -12969,6 +13524,8 @@ fn attach_document(scope: &mut v8::PinScope, mut tree: Tree) {
         state.checked_radios = Default::default();
         state.shadow_modes = HashMap::new();
         state.ownership_dirty = true;
+        state.ownership_full_reconcile = true;
+        state.ownership_dirty_roots.clear();
         state.ownership.clone()
     });
     // The shell's node wrappers leave the document's ownership graph with their tree.
@@ -12993,6 +13550,7 @@ fn window_dom_state(
     tree: Tree,
     parser_scripts: Vec<Handle>,
     el_template: v8::Global<v8::ObjectTemplate>,
+    bare_el_template: v8::Global<v8::ObjectTemplate>,
 ) -> DomState {
     let document_base = document_base::State::initial(&tree);
     DomState {
@@ -13010,6 +13568,7 @@ fn window_dom_state(
         top_layer_order_reliable: true,
         top_layer_work_remaining: 65_536,
         el_template,
+        bare_el_template,
         // Declarative roots get their modes once the binding can wrap them.
         shadow_modes: HashMap::new(),
         basics_state: None,
@@ -13028,6 +13587,8 @@ fn window_dom_state(
         browsing_context: true,
         ownership: None,
         ownership_dirty: true,
+        ownership_full_reconcile: true,
+        ownership_dirty_roots: Vec::new(),
         template_contents: Default::default(),
         custom_elements_active: false,
         form_submission_blocked: false,
@@ -13143,7 +13704,11 @@ fn install_engine_body(scope: &mut v8::PinScope, mut tree: Tree) {
         let t = build_el_template(scope);
         v8::Global::new(scope, t)
     };
-    let state = window_dom_state(tree, parser_scripts, el_template);
+    let bare_el_template = {
+        let t = build_bare_el_template(scope);
+        v8::Global::new(scope, t)
+    };
+    let state = window_dom_state(tree, parser_scripts, el_template, bare_el_template);
     DOM.with(|d| *d.borrow_mut() = Some(Box::new(state)));
     mutation_observers::may_queue_events();
 

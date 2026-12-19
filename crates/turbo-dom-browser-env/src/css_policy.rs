@@ -400,7 +400,7 @@ pub(super) fn write_inline(
         return;
     };
     let text = arg_str(scope, &args, 0);
-    with_tree_mut(|tree| tree.set_attribute(node, "style", &text));
+    with_tree_mut_no_ownership(|tree| tree.set_attribute(node, "style", &text));
     DOM.with(|dom| {
         // invariant: natives run under the DomScope of an installed DOM
         dom.borrow_mut().as_mut().unwrap().css_policy.inline.insert(

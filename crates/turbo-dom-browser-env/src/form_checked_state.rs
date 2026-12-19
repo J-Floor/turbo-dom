@@ -129,7 +129,7 @@ pub(super) fn group(node: Handle) {
         .into_iter()
         .filter(|peer| checked(*peer))
         .collect::<Vec<_>>();
-    with_tree_mut(|tree| {
+    with_tree_mut_no_ownership(|tree| {
         for &peer in &peers {
             tree.set_form_property(peer, FormProp::Checked, false);
         }
@@ -139,7 +139,7 @@ pub(super) fn group(node: Handle) {
     }
 }
 pub(super) fn set(node: Handle, value: bool) {
-    with_tree_mut(|tree| tree.set_form_property(node, FormProp::Checked, value));
+    with_tree_mut_no_ownership(|tree| tree.set_form_property(node, FormProp::Checked, value));
     group(node);
 }
 pub(super) fn attribute_changed(node: Handle, name: &str) {

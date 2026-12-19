@@ -153,6 +153,12 @@ fn shaping(kerning: &str, rendering: &str) -> CanvasShaping {
     }
 }
 
+thread_local! {
+    /// Cached default bundled font registry so `measureText` without `set_canvas_fonts` does
+    /// not rebuild/reparse bundled font faces on every call.
+    static BUNDLED_FONTS: FontRegistry = FontRegistry::new();
+}
+
 /// The run's metrics at the alphabetic baseline under `font` (an unparsable font measures
 /// as the default) and the other text attributes.
 fn measure(
@@ -163,13 +169,21 @@ fn measure(
     attributes: &TextAttributes,
 ) -> CanvasTextMetrics {
     let font = parse_font(font).unwrap_or_else(default_font);
-    let bundled;
-    let registry = if let Some(fonts) = fonts {
-        fonts
-    } else {
-        bundled = FontRegistry::new();
-        &bundled
-    };
+    match fonts {
+        Some(fonts) => measure_in(fonts, text, &font, direction, attributes),
+        None => {
+            BUNDLED_FONTS.with(|bundled| measure_in(bundled, text, &font, direction, attributes))
+        }
+    }
+}
+
+fn measure_in(
+    registry: &FontRegistry,
+    text: &str,
+    font: &CanvasFont,
+    direction: &str,
+    attributes: &TextAttributes,
+) -> CanvasTextMetrics {
     let families: Vec<&str> = font.families.iter().map(String::as_str).collect();
     let face = registry
         .select(&families, font.weight, font.italic)
@@ -538,6 +552,42 @@ fn can_split_mixed_ltr(text: &str, shaping: CanvasShaping) -> bool {
         })
 }
 
+thread_local! {
+    /// Bounded cache for repeated system-font `measureText` calls (e.g. table column sizing).
+    static MEASURE_CACHE: RefCell<rustc_hash::FxHashMap<(String, String, String, String, String, String, String), CanvasTextMetrics>> =
+        RefCell::new(rustc_hash::FxHashMap::default());
+}
+
+/// The bundled-face metrics of one run, remembered for repeated `measureText` calls.
+fn measure_system_cached(
+    text: &str,
+    font: &str,
+    direction: &str,
+    attributes: TextAttributes,
+) -> CanvasTextMetrics {
+    let key = (
+        text.to_owned(),
+        font.to_owned(),
+        direction.to_owned(),
+        attributes.letter_spacing.clone(),
+        attributes.word_spacing.clone(),
+        attributes.kerning.clone(),
+        attributes.rendering.clone(),
+    );
+    if let Some(cached) = MEASURE_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return cached;
+    }
+    let measured = measure(None, text, font, direction, &attributes);
+    MEASURE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(key, measured.clone());
+    });
+    measured
+}
+
 /// `__canvasMeasureTextNative(text, font, textAlign, textBaseline, direction,
 /// letterSpacing, wordSpacing, fontKerning, textRendering)`: the
 /// `TextMetrics` fields ([`fields`]) as an array.
@@ -551,22 +601,21 @@ pub(super) fn measure_text_native(
     let align = arg_str(scope, &args, 2);
     let baseline = arg_str(scope, &args, 3);
     let direction = arg_str(scope, &args, 4);
-    let number =
-        |scope: &mut v8::PinScope, i| args.get(i).number_value(scope).unwrap_or(0.0) as f32;
-    let attributes = TextAttributes {
-        letter_spacing: arg_str(scope, &args, 5),
-        word_spacing: arg_str(scope, &args, 6),
-        kerning: arg_str(scope, &args, 7),
-        rendering: arg_str(scope, &args, 8),
-    };
+    let letter_spacing = arg_str(scope, &args, 5);
+    let word_spacing = arg_str(scope, &args, 6);
+    let kerning = arg_str(scope, &args, 7);
+    let rendering = arg_str(scope, &args, 8);
     let fonts = scope.get_current_context().get_slot::<CanvasFonts>();
-    let metrics = measure(
-        fonts.as_deref().map(|fonts| &fonts.0),
-        &text,
-        &font,
-        &direction,
-        &attributes,
-    );
+    let attributes = TextAttributes {
+        letter_spacing,
+        word_spacing,
+        kerning,
+        rendering,
+    };
+    let metrics = match fonts.as_deref() {
+        Some(fonts) => measure(Some(&fonts.0), &text, &font, &direction, &attributes),
+        None => measure_system_cached(&text, &font, &direction, attributes),
+    };
     let values = fields(&metrics, &align, &baseline, &direction)
         .map(|value| v8::Number::new(scope, value).into());
     rv.set(v8::Array::new_with_elements(scope, &values).into());

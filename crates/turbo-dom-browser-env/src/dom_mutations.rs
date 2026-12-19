@@ -41,7 +41,13 @@ fn plan(
         return Err("NotFoundError");
     }
     let nodes = expand_incoming(tree, parent, incoming)?;
-    let original = tree.children(parent);
+    let parent_type = tree.node_type_id(parent);
+    let need_original = reference.is_some() || parent_type == 9;
+    let original = if need_original {
+        tree.children(parent)
+    } else {
+        Vec::new()
+    };
     let retained = |node: &Handle| !nodes.contains(node) && !remove.contains(node);
     let viable = reference.and_then(|reference| {
         original
@@ -54,7 +60,7 @@ fn plan(
                     .copied()
             })
     });
-    if tree.node_type_id(parent) == 9 {
+    if parent_type == 9 {
         let kinds = |nodes: &[Handle]| {
             nodes
                 .iter()
@@ -89,30 +95,48 @@ fn expand_incoming(
     parent: Handle,
     incoming: &[Handle],
 ) -> Result<Vec<Handle>, &'static str> {
-    let mut nodes = Vec::new();
+    let mut nodes = Vec::with_capacity(incoming.len());
+    let next_ancestor = |h: Handle| tree.parent(h).or_else(|| tree.shadow_host(h));
     for &node in incoming {
-        if tree.is_shadow_root(node)
-            || !matches!(tree.node_type_id(node), 1 | 3 | 4 | 7 | 8 | 10 | 11)
-        {
+        let kind = tree.node_type_id(node);
+        if tree.is_shadow_root(node) || !matches!(kind, 1 | 3 | 4 | 7 | 8 | 10 | 11) {
             return Err("HierarchyRequestError");
         }
-        let mut ancestor = Some(parent);
-        let mut visited = std::collections::HashSet::new();
-        while let Some(current) = ancestor {
-            if current == node || !visited.insert(current) {
+        // Floyd cycle detection avoids a heap-allocated HashSet per insertion while
+        // still catching both `node` being an ancestor of `parent` and any parent cycle.
+        let mut slow = Some(parent);
+        let mut fast = Some(parent);
+        let mut step = 0usize;
+        while let Some(current) = slow {
+            if current == node {
                 return Err("HierarchyRequestError");
             }
-            ancestor = tree.parent(current).or_else(|| tree.shadow_host(current));
+            slow = next_ancestor(current);
+            if let Some(f) = fast {
+                fast = next_ancestor(f).and_then(next_ancestor);
+                if fast.is_some() && fast == slow {
+                    return Err("HierarchyRequestError");
+                }
+            }
+            step += 1;
+            if step > 1_000_000 {
+                return Err("HierarchyRequestError");
+            }
         }
-        let expanded = if tree.node_type_id(node) == 11 {
-            tree.children(node)
+        if kind == 11 {
+            let mut child = tree.first_child(node);
+            while let Some(c) = child {
+                if !nodes.is_empty() {
+                    nodes.retain(|&existing| existing != c);
+                }
+                nodes.push(c);
+                child = tree.next_sibling(c);
+            }
         } else {
-            vec![node]
-        };
-        for child in expanded {
-            // A repeated argument moves its earlier occurrence to the last position.
-            nodes.retain(|&existing| existing != child);
-            nodes.push(child);
+            if !nodes.is_empty() {
+                nodes.retain(|&existing| existing != node);
+            }
+            nodes.push(node);
         }
     }
     Ok(nodes)
@@ -303,7 +327,9 @@ fn detach_planned_input<'s>(
     }
     if original_parent.is_some() && original_parent != keep_parent {
         range_live::removing(scope, handle);
-        with_tree_mut(|tree| tree.remove_child(parent.expect("validated source parent"), handle));
+        with_tree_mut_structural(&[handle], |tree| {
+            tree.remove_child(parent.expect("validated source parent"), handle)
+        });
         mutation_observers::flush(scope);
     }
     Some(())
@@ -466,7 +492,7 @@ fn remove_physical_inputs<'s>(
             // No wrapper projection precedes the physical write. Its ordinary
             // mutation payload supplies retained sibling identities afterward.
             range_live::removing(scope, handle);
-            with_tree_mut(|tree| tree.remove_child(parent, handle));
+            with_tree_mut_structural(&[handle], |tree| tree.remove_child(parent, handle));
             let first = staged.nodes.is_empty();
             staged.nodes.push(v8::Global::new(scope, node));
             let event = match lifecycle {
@@ -778,7 +804,7 @@ fn insert_prepared(
                 continue;
             }
             range_live::removing(scope, node);
-            with_tree_mut(|tree| tree.remove_child(old_parent, node));
+            with_tree_mut_structural(&[node], |tree| tree.remove_child(old_parent, node));
         }
     }
     let removed = with_tree(|tree| {
@@ -795,24 +821,26 @@ fn insert_prepared(
         } else if let Some(reference) = plan.reference {
             tree.previous_sibling(reference)
         } else {
-            tree.children(parent).last().copied()
+            tree.last_child(parent)
         }
     })
     .flatten();
     mutation_observers::quiet(scope, |scope| {
         for &node in &removed {
             range_live::removing(scope, node);
-            with_tree_mut(|tree| tree.remove_child(parent, node));
+            with_tree_mut_structural(&[node], |tree| tree.remove_child(parent, node));
         }
-        let index = with_tree(|tree| {
-            let children = tree.children(parent);
-            plan.reference
-                .and_then(|reference| children.iter().position(|&node| node == reference))
-                .unwrap_or(children.len())
-        })
-        .unwrap_or(0);
-        range_live::inserting(scope, parent, index, plan.nodes.len());
-        with_tree_mut(|tree| {
+        if range_live::has_non_editor_ranges(scope) {
+            let index = with_tree(|tree| {
+                let children = tree.children(parent);
+                plan.reference
+                    .and_then(|reference| children.iter().position(|&node| node == reference))
+                    .unwrap_or(children.len())
+            })
+            .unwrap_or(0);
+            range_live::inserting(scope, parent, index, plan.nodes.len());
+        }
+        with_tree_mut_structural(&plan.nodes, |tree| {
             for &node in &plan.nodes {
                 tree.insert_before(parent, node, plan.reference);
             }
@@ -1015,7 +1043,7 @@ fn drain_fragment(scope: &mut v8::PinScope, node: &NodeView) {
         for &child in &children {
             html_popover::disconnect(scope, child, true);
             range_live::removing(scope, child);
-            with_tree_mut(|tree| tree.remove_child(parent, child));
+            with_tree_mut_structural(&[child], |tree| tree.remove_child(parent, child));
         }
     });
     mutation_observers::child_list(scope, parent, Vec::new(), children, None, None);
@@ -1529,7 +1557,9 @@ fn materialize_planned<'s>(
             }
             Prepared::Text(text) => {
                 // invariant: an installed DOM tree is in scope
-                handles.push(with_tree_mut(|tree| tree.create_text_node_utf16(&text)).unwrap());
+                handles.push(
+                    with_tree_mut_no_ownership(|tree| tree.create_text_node_utf16(&text)).unwrap(),
+                );
             }
         }
     }

@@ -65,6 +65,7 @@ impl Data {
         DOM_ID.with(|id| id.set(self.id));
         NEXT_DOM_ID.with(|id| id.set(self.next_id));
         OTHER_DOMS.with(|rows| *rows.borrow_mut() = self.others);
+        dom_ownership::mark_other_doms_dirty();
         DOM_CONTEXTS.with(|rows| *rows.borrow_mut() = self.contexts);
         event_listeners::put_isolation_state(self.listeners);
         mutation_observers::put_isolation_state(self.observers);

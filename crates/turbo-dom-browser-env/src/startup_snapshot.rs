@@ -278,9 +278,13 @@ pub(crate) fn rehydrate(scope: &mut v8::PinScope) -> bool {
         let template = build_el_template(scope);
         v8::Global::new(scope, template)
     };
+    let bare_el_template = {
+        let template = build_bare_el_template(scope);
+        v8::Global::new(scope, template)
+    };
     let tree = Tree::parse_with_processing_instructions(SHELL_HTML);
     let root = tree.root();
-    let mut state = window_dom_state(tree, Vec::new(), el_template);
+    let mut state = window_dom_state(tree, Vec::new(), el_template, bare_el_template);
     // Snapshot creation requires the private bootstrap handshake above.
     state.view_transitions.ready = true;
     state.basics_state = stored::<v8::Object>(scope, context, BASICS_STATE)
