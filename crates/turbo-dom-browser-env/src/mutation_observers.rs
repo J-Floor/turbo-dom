@@ -937,13 +937,6 @@ fn payload_base<'s>(
                 set_prop(scope, object, "removedNodes", values.into());
             }
         }
-        let candidates = script_state::candidates(event);
-        let candidates = if candidates.is_empty() {
-            v8::Array::new(scope, 0)
-        } else {
-            nodes(scope, &candidates)
-        };
-        set_prop(scope, object, "scriptCandidates", candidates.into());
     } else {
         let empty_added = v8::Array::new(scope, 0);
         set_prop(scope, object, "added", empty_added.into());
@@ -951,9 +944,14 @@ fn payload_base<'s>(
         let empty_removed = v8::Array::new(scope, 0);
         set_prop(scope, object, "removed", empty_removed.into());
         set_prop(scope, object, "removedNodes", empty_removed.into());
-        let empty_candidates = v8::Array::new(scope, 0);
-        set_prop(scope, object, "scriptCandidates", empty_candidates.into());
     }
+    let candidates = script_state::candidates(event);
+    let candidates = if candidates.is_empty() {
+        v8::Array::new(scope, 0)
+    } else {
+        nodes(scope, &candidates)
+    };
+    set_prop(scope, object, "scriptCandidates", candidates.into());
     for (name, handle) in [
         ("previousSibling", event.previous_sibling),
         ("nextSibling", event.next_sibling),
