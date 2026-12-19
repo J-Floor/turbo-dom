@@ -875,6 +875,21 @@ mod tests {
             true,
         );
     }
+
+    #[test]
+    fn setting_src_on_connected_empty_script_delivers_script_candidate() {
+        check(
+            r#"(()=>{
+          const s=document.createElement('script');
+          document.head.append(s);
+          if(hostScript('state',s)!=='false,false,true')throw Error('empty connected script should not start: '+hostScript('state',s));
+          s.setAttribute('src','https://example.test/app.js');
+          if(hostScript('state',s)!=='true,false,true')throw Error('setting src on connected empty script did not prepare via scriptCandidates: '+hostScript('state',s));
+          return true;
+        })()"#,
+            true,
+        );
+    }
 }
 
 #[cfg(test)]
