@@ -27,6 +27,11 @@ on:
         type: string
         required: false
         default: ""
+      merge_from_tag:
+        description: Optional prior release tag whose verified SDK tarballs/records to merge into release_tag
+        type: string
+        required: false
+        default: ""
 
 concurrency:
   group: jfloor-v8-sdk-${{ github.ref_name }}-${{ inputs.variant || 'both' }}-${{ inputs.targets || 'all' }}
@@ -128,18 +133,31 @@ jobs:
           python3 --version
           # Ensure bindgen has libclang >= 21.1 for V8 C++20 headers.
           llvm_prefix=""
-          for candidate in /opt/homebrew/opt/llvm /usr/local/opt/llvm; do
-            if [ -d "$candidate/lib" ] && "$candidate/bin/clang" --version | head -n 1 | grep -Eq 'version (2[1-9]|[3-9][0-9])\.'; then
+          for candidate in /opt/homebrew/opt/llvm@21 /opt/homebrew/opt/llvm /usr/local/opt/llvm@21 /usr/local/opt/llvm; do
+            if [ -d "$candidate/lib" ] && [ -x "$candidate/bin/clang" ] && "$candidate/bin/clang" --version | head -n 1 | grep -Eq 'version (2[1-9]|[3-9][0-9])\.'; then
               llvm_prefix="$candidate"
               break
             fi
           done
           if [ -z "$llvm_prefix" ]; then
-            brew install llvm
-            llvm_prefix="$(brew --prefix llvm)"
+            if [ "$(uname -m)" = "x86_64" ]; then
+              # Homebrew dropped Intel macOS bottles for LLVM >= 21; fetch prebuilt conda-forge clang/libclang 21.1.8 via pinned micromamba.
+              mm="$RUNNER_TEMP/micromamba"
+              curl -fsSL "https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-0/micromamba-osx-64" -o "$mm"
+              got_mm=$(shasum -a 256 "$mm" | awk '{print $1}')
+              test "$got_mm" = "7145a006d7885546b4e3fdfb5115eafa8a8a19b7e11f3d1fdb7ae3ac25bae2dc"
+              chmod +x "$mm"
+              llvm_prefix="$RUNNER_TEMP/llvm21"
+              "$mm" create -y -p "$llvm_prefix" -c conda-forge clang=21.1.8 libclang=21.1.8
+            else
+              brew install llvm@21
+              llvm_prefix="$(brew --prefix llvm@21)"
+            fi
           fi
-          test -d "$llvm_prefix/lib"
+          "$llvm_prefix/bin/clang" --version
+          test -f "$llvm_prefix/lib/libclang.dylib"
           echo "LIBCLANG_PATH=$llvm_prefix/lib" >> "$GITHUB_ENV"
+          echo "DYLD_FALLBACK_LIBRARY_PATH=$llvm_prefix/lib" >> "$GITHUB_ENV"
           echo "RUSTY_V8_BINDGEN_RESOURCE_DIR=$("$llvm_prefix/bin/clang" -print-resource-dir)" >> "$GITHUB_ENV"
 
       - name: Windows toolchain verification (MSVC + Python)
@@ -301,18 +319,52 @@ jobs:
 
       - name: Assemble SHA256SUMS and sdk-release-158.json
         shell: bash
+        env:
+          MERGE_FROM_TAG: ${{ inputs.merge_from_tag || '' }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import glob, json
+          import glob, hashlib, json, os, urllib.request
           from pathlib import Path
 
           pins = json.loads(Path("crates/turbo-dom-v8/pins-158.json").read_text())
           identity = {k: pins[k] for k in ("package", "version", "source", "v8", "patches", "generated")}
-          assets = []
+          by_key = {}
           for p in sorted(glob.glob("dist/record-*.json")):
-              assets.append(json.loads(Path(p).read_text()))
+              rec = json.loads(Path(p).read_text())
+              by_key[(rec["target"], rec["variant"])] = rec
               Path(p).unlink()
+
+          merge_tag = os.environ.get("MERGE_FROM_TAG", "").strip()
+          if merge_tag:
+              repo = os.environ["GITHUB_REPOSITORY"]
+              base = f"https://github.com/{repo}/releases/download/{merge_tag}"
+              sums_text = urllib.request.urlopen(f"{base}/SHA256SUMS").read().decode("utf-8")
+              expected_sums = {}
+              for line in sums_text.splitlines():
+                  parts = line.strip().split()
+                  if len(parts) == 2:
+                      expected_sums[parts[1].lstrip("*")] = parts[0]
+              prior_bytes = urllib.request.urlopen(f"{base}/sdk-release-158.json").read()
+              if hashlib.sha256(prior_bytes).hexdigest() != expected_sums.get("sdk-release-158.json"):
+                  raise SystemExit(f"sdk-release-158.json digest mismatch in {merge_tag}")
+              prior = json.loads(prior_bytes.decode("utf-8"))
+              if prior.get("sourceIdentity") != identity:
+                  raise SystemExit(f"sourceIdentity mismatch between {merge_tag} and current pins-158.json")
+              for rec in prior["assets"]:
+                  key = (rec["target"], rec["variant"])
+                  if key in by_key:
+                      continue
+                  asset = rec["asset"]
+                  dest = Path("dist") / asset
+                  urllib.request.urlretrieve(f"{base}/{asset}", dest)
+                  got = hashlib.sha256(dest.read_bytes()).hexdigest()
+                  if got != rec["sha256"] or got != expected_sums.get(asset):
+                      raise SystemExit(f"SHA-256 mismatch merging {asset} from {merge_tag}")
+                  by_key[key] = rec
+
+          assets = [by_key[k] for k in sorted(by_key)]
           manifest = {
               "schema": 1,
               "sourceIdentity": identity,
@@ -320,7 +372,7 @@ jobs:
           }
           Path("dist/sdk-release-158.json").write_text(json.dumps(manifest, indent=2) + "\n")
           PY
-          (cd dist && sha256sum turbo-dom-v8-*.tar.gz sdk-release-158.json | tee SHA256SUMS)
+          (cd dist && sha256sum turbo-dom-v8-*.tar.gz sdk-release-158.json | LC_ALL=C sort | tee SHA256SUMS)
           cat dist/sdk-release-158.json
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
