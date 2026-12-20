@@ -1,0 +1,54 @@
+name: jos-focus-tests
+
+# Manual-only check for the live :focus / :focus-visible / :focus-within selectors and
+# the jsdom-mode button defaults in turbo-dom-browser-env.
+on:
+  workflow_dispatch:
+  push:
+    branches: [jos-0.8.11]
+
+permissions: {}
+
+env:
+  RUST_TOOLCHAIN: 1.98.0
+
+jobs:
+  focus:
+    name: focus selectors (linux x64, default V8)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-browser-env-default
+      V8_PATCH: patch.crates-io.turbo-dom-v8.path="crates/turbo-dom-v8/crate"
+    steps:
+      - name: Keep checked-out bytes exact (patch hashes are pinned)
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (v1)
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt
+      - name: Generate pinned Chrome 158 Rust crate
+        run: python scripts/prepare-generated.py --download
+      - name: Restore permanent checksum-pinned Chrome 158 SDK
+        run: |
+          python crates/turbo-dom-v8/scripts/release_sdk_158.py \
+            --out "$RUNNER_TEMP/rusty_v8_target/release/gn_out/release-sdk" \
+            --target "x86_64-unknown-linux-gnu" --variant "default" >> "$GITHUB_ENV"
+      - name: rustfmt-clean workspace
+        run: cargo fmt --all --check
+      - name: Focus selector tests (projection, live focus and blur, style epoch, jsdom button)
+        run: cargo test -p turbo-dom-browser-env --lib --config "$V8_PATCH" --features host-internals,test-support -- focus_selector
+      - name: Selector perf gate (a focus-free selector skips every transform)
+        run: cargo test -p turbo-dom-browser-env --lib --config "$V8_PATCH" --features host-internals,test-support -- transforms_that_cannot_apply_are_skipped_per_selector
+      - name: Interest-source selector projection (button:focus stays non-volatile)
+        run: cargo test -p turbo-dom-browser-env --lib --config "$V8_PATCH" --features host-internals,test-support -- volatile_interest_projection_changes_without_a_revision_change
+      - name: Core query tests (focus stays never-matching in the static engine)
+        run: cargo test -p turbo-dom --lib -- pseudo_unknown_matches_nothing
