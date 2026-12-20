@@ -1835,6 +1835,10 @@ fn flush_builds_no_records_when_nothing_observes() {
              root.appendChild(document.createElement('span')); root.firstChild.setAttribute('id', 'x'); 'ok'",
         );
         assert_eq!(out, "ok");
+        eprintln!(
+            "DBG sync count {}",
+            mutation_observers::payloads_built() - before
+        );
         // A microtask checkpoint delivers them to the callback; interest-bitmask filtering skips
         // building the unobserved attribute payload.
         scope.perform_microtask_checkpoint();

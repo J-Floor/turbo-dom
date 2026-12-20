@@ -375,6 +375,12 @@ fn child_list_mode<'s>(
     shadow_slots::mutation(scope, &native_event);
     html_media::mutation(&native_event);
     let consumer = consumer(scope);
+    #[cfg(test)]
+    eprintln!(
+        "DBG child_list_mode observers={} depth={}",
+        observers.len(),
+        CHILD_LIST_DEPTH.with(|d| d.get())
+    );
     let reactions = custom_elements::reactions_active(scope);
     let skip = smil_fast_path(
         scope,
@@ -634,6 +640,18 @@ fn deliver(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v
         .and_then(|value| v8::Local::<v8::Array>::try_from(value).ok());
     let count = pending.length();
     let slot_count = slots.map_or(0, |slots| slots.length());
+    for index in 0..count {
+        let Some(observer) = pending
+            .get_index(scope, index)
+            .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())
+        else {
+            continue;
+        };
+        if let Some(unschedule) = function(scope, observer, "unschedule") {
+            let receiver = v8::undefined(scope);
+            unschedule.call(scope, receiver.into(), &[]);
+        }
+    }
     if scope.is_execution_terminating() {
         return;
     }
@@ -658,10 +676,6 @@ fn deliver(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v
             }
             continue;
         };
-        if let Some(unschedule) = function(scope, observer, "unschedule") {
-            let receiver = v8::undefined(scope);
-            unschedule.call(scope, receiver.into(), &[]);
-        }
         #[cfg(test)]
         if TERMINATE_ORDER_READ.with(|flag| flag.replace(false)) {
             scope.terminate_execution();
@@ -1124,6 +1138,12 @@ pub(super) fn flush(scope: &mut v8::PinScope) {
             let consumer = consumer(scope);
             let kind_bit = record_interest_bit(&native_event.event.record);
             let reactions = custom_elements::reactions_active(scope);
+            #[cfg(test)]
+            eprintln!(
+                "DBG flush kind={kind_bit} any={any_interest} reactions={reactions} consumer={} observers={}",
+                consumer.is_some(),
+                observers.len()
+            );
             let wanted = (any_interest & kind_bit) != 0
                 || (kind_bit == INTEREST_CHILD_LIST && CHILD_LIST_DEPTH.with(|d| d.get() != 0))
                 || reactions

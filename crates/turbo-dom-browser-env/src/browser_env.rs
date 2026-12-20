@@ -9061,6 +9061,20 @@ fn get_node_data(
         rv.set(v8::null(scope).into());
     }
 }
+/// CharacterData.data uses LegacyNullToEmptyString, while nullable nodeValue maps both
+/// null and undefined to the empty string.
+fn character_data_setter_units(
+    scope: &mut v8::PinScope,
+    value: v8::Local<v8::Value>,
+    is_node_value: bool,
+) -> Option<Vec<u16>> {
+    if value.is_null() || (value.is_undefined() && is_node_value) {
+        return Some(Vec::new());
+    }
+    let value = value.to_string(scope)?;
+    // invariant: value produced by engine code, never page input
+    Some(dom_units(scope, value.into()).unwrap())
+}
 fn set_node_data(
     scope: &mut v8::PinScope,
     name: v8::Local<v8::Name>,
@@ -9072,18 +9086,9 @@ fn set_node_data(
     if !with_tree(|tree| matches!(tree.node_type_id(h), 2 | 3 | 4 | 7 | 8)).unwrap_or(false) {
         return;
     }
-    // CharacterData.data uses LegacyNullToEmptyString, while nullable
-    // nodeValue maps both null and undefined to the empty string.
-    let data = if value.is_null()
-        || (value.is_undefined() && name.to_rust_string_lossy(scope) == "nodeValue")
-    {
-        Vec::new()
-    } else {
-        let Some(value) = value.to_string(scope) else {
-            return;
-        };
-        // invariant: value produced by engine code, never page input
-        dom_units(scope, value.into()).unwrap()
+    let is_node_value = name.to_rust_string_lossy(scope) == "nodeValue";
+    let Some(data) = character_data_setter_units(scope, value, is_node_value) else {
+        return;
     };
     html_popover::attribute_node_change(scope, h, Some(&String::from_utf16_lossy(&data)));
     range_live::replacing_data(scope, h, 0, character_units(h).len(), data.len());
@@ -10334,13 +10339,8 @@ fn dispatch_direct_setter<'s>(
                 if !matches!(kind, 2 | 3 | 4 | 7 | 8) {
                     return;
                 }
-                let data = if value.is_null() && is_node_value {
-                    Vec::new()
-                } else {
-                    let Some(value) = value.to_string(scope) else {
-                        return;
-                    };
-                    dom_units(scope, value.into()).unwrap()
+                let Some(data) = character_data_setter_units(scope, value, is_node_value) else {
+                    return;
                 };
                 html_popover::attribute_node_change(
                     scope,
@@ -10354,7 +10354,7 @@ fn dispatch_direct_setter<'s>(
                     character_units(handle).len(),
                     data.len(),
                 );
-                with_tree_mut_no_ownership(|t| t.set_text_content_utf16(handle, &data));
+                set_character_data_units(handle, &data);
                 element_relations::attribute_node_changed(scope, handle);
             });
             true
