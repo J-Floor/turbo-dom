@@ -449,7 +449,7 @@ pub(super) fn live_observer_count(scope: &mut v8::PinScope) -> usize {
                 .observers
                 .borrow()
                 .iter()
-                .filter(|weak| weak.to_local(scope).is_some())
+                .filter(|(weak, _)| weak.to_local(scope).is_some())
                 .count()
         })
 }
@@ -484,19 +484,19 @@ pub(super) fn restore_after_tree_attach(scope: &mut v8::PinScope, document: v8::
             .observers
             .borrow()
             .iter()
-            .filter_map(|weak| weak.to_local(scope))
+            .filter_map(|(weak, _)| weak.to_local(scope))
             .any(|existing| existing.strict_equals(observer.into()));
         if !exists {
-            registry
-                .observers
-                .borrow_mut()
-                .push(v8::Weak::new(scope, observer));
+            registry.observers.borrow_mut().push((
+                v8::Weak::new(scope, observer),
+                INTEREST_ATTRIBUTES | INTEREST_CHARACTER_DATA | INTEREST_CHILD_LIST,
+            ));
         }
         added = true;
     }
     if added {
         ENABLED.with(|enabled| enabled.set(true));
-        with_tree_mut(Tree::start_recording);
+        with_tree_mut_no_ownership(Tree::start_recording);
     }
 }
 
