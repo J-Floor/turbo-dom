@@ -292,4 +292,41 @@ mod tests {
             assert_eq!(eval(scope, border), "2px");
         });
     }
+
+    const EVENT_DATA: &str = r#"(() => {
+      const plain = { getData: () => 'x' };
+      const real = new DataTransfer();
+      const outcome = (make) => { try { return make(); } catch (error) { return error.message; } };
+      return [
+        outcome(() => new ClipboardEvent('paste', { clipboardData: plain }).clipboardData === plain),
+        outcome(() => new DragEvent('dragleave', { dataTransfer: plain }).dataTransfer === plain),
+        outcome(() => new ClipboardEvent('paste', { clipboardData: real }).clipboardData === real),
+        outcome(() => new DragEvent('drop', { dataTransfer: real }).dataTransfer === real),
+        outcome(() => new ClipboardEvent('paste', { clipboardData: null }).clipboardData),
+        outcome(() => new DragEvent('drop').dataTransfer),
+      ].join('|');
+    })()"#;
+
+    #[test]
+    fn jsdom_mode_takes_plain_object_clipboard_and_drag_data() {
+        with_page(|scope| {
+            set_computed_style_mode(scope, ComputedStyleMode::Jsdom);
+            assert_eq!(eval(scope, EVENT_DATA), "true|true|true|true|null|null");
+            set_computed_style_mode(scope, ComputedStyleMode::Chrome);
+        });
+    }
+
+    #[test]
+    fn chrome_mode_still_rejects_plain_object_clipboard_and_drag_data() {
+        with_page(|scope| {
+            let parts = eval(scope, EVENT_DATA);
+            let parts: Vec<&str> = parts.split('|').collect();
+            assert_eq!(parts[0], "clipboardData must be a DataTransfer");
+            assert_eq!(
+                parts[1],
+                "Failed to construct 'DragEvent': Failed to read the 'dataTransfer' property from 'DragEventInit': Failed to convert value to 'DataTransfer'."
+            );
+            assert_eq!(&parts[2..], ["true", "true", "null", "null"]);
+        });
+    }
 }

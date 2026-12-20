@@ -2995,7 +2995,7 @@
     // the init dict. The DataTransfer interface is installed later (file_inputs.js), so the member
     // is validated lazily against g.DataTransfer at construction time, as a `DataTransfer?` IDL.
     var dragStates=new WeakMap();
-    function dragDataTransfer(value){if(value===undefined||value===null)return null;var DT=g.DataTransfer;if(DT&&value instanceof DT)return value;throw new TypeError("Failed to construct 'DragEvent': Failed to read the 'dataTransfer' property from 'DragEventInit': Failed to convert value to 'DataTransfer'.");}
+    function dragDataTransfer(value){if(value===undefined||value===null)return null;var DT=g.DataTransfer;if(computedStyleJsdom||DT&&value instanceof DT)return value;throw new TypeError("Failed to construct 'DragEvent': Failed to read the 'dataTransfer' property from 'DragEventInit': Failed to convert value to 'DataTransfer'.");}
     class DragEvent extends MouseEvent {
       constructor(type,init={}){if(!arguments.length)throw new TypeError("Failed to construct 'DragEvent': 1 argument required, but only 0 present.");super(type,init);$call($wmSet,dragStates,this,{dataTransfer:dragDataTransfer((init||{}).dataTransfer)});}
     }
@@ -3139,9 +3139,10 @@
     function touchEventGetter(name){member(TouchEvent.prototype,name,{get:function(){return touchRecord(this,'TouchEvent')[name];}});}
     ['touches','targetTouches','changedTouches','altKey','metaKey','ctrlKey','shiftKey'].forEach(touchEventGetter);tagEvent(TouchEvent,'TouchEvent');
     function legacyEventState(receiver,kind){var state=collectionGet(receiver);if(!state||state.kind!==kind)throw new TypeError('Illegal invocation');return state;}
+    function clipboardDataOf(value){if(value===undefined||value===null)return null;if(computedStyleJsdom)return value;var record=collectionGet(value);if(!record||record.kind!=='DataTransfer')throw new TypeError('clipboardData must be a DataTransfer');return value;}
     class ClipboardEvent extends Event {
       constructor(type,init={}){if(!arguments.length)throw new TypeError('A type is required');var convertedType=eventString(type);super(convertedType,init);init=init||{};var value=init.clipboardData;
-        if(value===undefined||value===null)value=null;else {var record=collectionGet(value);if(!record||record.kind!=='DataTransfer')throw new TypeError('clipboardData must be a DataTransfer');}
+        value=clipboardDataOf(value);
         collectionSet(this,{kind:'ClipboardEvent',clipboardData:value});
       }
     }

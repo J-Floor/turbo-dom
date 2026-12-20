@@ -44,7 +44,7 @@ jobs:
             --target "x86_64-unknown-linux-gnu" --variant "default" >> "$GITHUB_ENV"
       - name: rustfmt-clean workspace
         run: cargo fmt --all --check
-      - name: Focus selector tests (projection, live focus and blur, style epoch, jsdom button)
+      - name: Focus selector and jsdom-mode tests (button face, clipboard and drag data)
         run: cargo test -p turbo-dom-browser-env --lib --config "$V8_PATCH" --features host-internals,test-support -- focus_selector
       - name: Selector perf gate (a focus-free selector skips every transform)
         run: cargo test -p turbo-dom-browser-env --lib --config "$V8_PATCH" --features host-internals,test-support -- transforms_that_cannot_apply_are_skipped_per_selector
