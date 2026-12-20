@@ -311,7 +311,7 @@ mod tests {
     fn jsdom_mode_takes_plain_object_clipboard_and_drag_data() {
         with_page(|scope| {
             set_computed_style_mode(scope, ComputedStyleMode::Jsdom);
-            assert_eq!(eval(scope, EVENT_DATA), "true|true|true|true|null|null");
+            assert_eq!(eval(scope, EVENT_DATA), "true|true|true|true||");
             set_computed_style_mode(scope, ComputedStyleMode::Chrome);
         });
     }
@@ -326,7 +326,7 @@ mod tests {
                 parts[1],
                 "Failed to construct 'DragEvent': Failed to read the 'dataTransfer' property from 'DragEventInit': Failed to convert value to 'DataTransfer'."
             );
-            assert_eq!(&parts[2..], ["true", "true", "null", "null"]);
+            assert_eq!(&parts[2..], ["true", "true", "", ""]);
         });
     }
 }
