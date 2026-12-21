@@ -344,7 +344,9 @@ pub(super) fn selector(scope: &mut v8::PinScope, anchor: Handle, source: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browser_env::{dispatch_host_event, mark_event_trusted, reset};
+    use crate::browser_env::{
+        dispatch_host_event, mark_event_trusted, reset, set_computed_style_mode, ComputedStyleMode,
+    };
 
     fn project(tree: &Tree, anchor: Handle, active: Option<Handle>, source: &str) -> String {
         let mut chain = Vec::new();
@@ -817,6 +819,60 @@ mod tests {
             let saved = super::super::take_dom();
             super::super::put_dom(saved);
             assert_eq!(visible(scope, "btn"), "false");
+        });
+    }
+
+    #[test]
+    fn jsdom_mode_leaves_out_the_button_user_agent_face() {
+        with_page(|scope| {
+            let read = "['btn', 'go'].map((id) => getComputedStyle(document.getElementById(id)).backgroundColor).join('|')";
+            let border = "getComputedStyle(document.getElementById('btn')).borderWidth";
+            assert_eq!(eval(scope, read), "rgb(239, 239, 239)|rgb(239, 239, 239)");
+            assert_eq!(eval(scope, border), "2px");
+            set_computed_style_mode(scope, ComputedStyleMode::Jsdom);
+            // jsdom 27.4: `rgba(0, 0, 0, 0)` for both, and an empty `borderWidth`.
+            assert_eq!(eval(scope, read), "rgba(0, 0, 0, 0)|rgba(0, 0, 0, 0)");
+            assert_eq!(eval(scope, border), "");
+            set_computed_style_mode(scope, ComputedStyleMode::Chrome);
+            assert_eq!(eval(scope, read), "rgb(239, 239, 239)|rgb(239, 239, 239)");
+            assert_eq!(eval(scope, border), "2px");
+        });
+    }
+
+    const EVENT_DATA: &str = r#"(() => {
+      const plain = { getData: () => 'x' };
+      const real = new DataTransfer();
+      const outcome = (make) => { try { return make(); } catch (error) { return error.message; } };
+      return [
+        outcome(() => new ClipboardEvent('paste', { clipboardData: plain }).clipboardData === plain),
+        outcome(() => new DragEvent('dragleave', { dataTransfer: plain }).dataTransfer === plain),
+        outcome(() => new ClipboardEvent('paste', { clipboardData: real }).clipboardData === real),
+        outcome(() => new DragEvent('drop', { dataTransfer: real }).dataTransfer === real),
+        outcome(() => new ClipboardEvent('paste', { clipboardData: null }).clipboardData),
+        outcome(() => new DragEvent('drop').dataTransfer),
+      ].join('|');
+    })()"#;
+
+    #[test]
+    fn jsdom_mode_takes_plain_object_clipboard_and_drag_data() {
+        with_page(|scope| {
+            set_computed_style_mode(scope, ComputedStyleMode::Jsdom);
+            assert_eq!(eval(scope, EVENT_DATA), "true|true|true|true||");
+            set_computed_style_mode(scope, ComputedStyleMode::Chrome);
+        });
+    }
+
+    #[test]
+    fn chrome_mode_still_rejects_plain_object_clipboard_and_drag_data() {
+        with_page(|scope| {
+            let parts = eval(scope, EVENT_DATA);
+            let parts: Vec<&str> = parts.split('|').collect();
+            assert_eq!(parts[0], "clipboardData must be a DataTransfer");
+            assert_eq!(
+                parts[1],
+                "Failed to construct 'DragEvent': Failed to read the 'dataTransfer' property from 'DragEventInit': Failed to convert value to 'DataTransfer'."
+            );
+            assert_eq!(&parts[2..], ["true", "true", "", ""]);
         });
     }
 }
