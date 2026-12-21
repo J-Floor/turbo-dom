@@ -236,7 +236,7 @@ fn page_patched_intrinsics_keep_style_insertion_working() {
 /// constructor" for the others.
 #[test]
 fn constructors_called_without_new_throw_blink_messages() {
-    const CONSTRUCTIBLE: &str = "UIEvent MouseEvent KeyboardEvent InputEvent FocusEvent PointerEvent WheelEvent CustomEvent PopStateEvent HashChangeEvent ProgressEvent CloseEvent Document DocumentFragment Text Comment EventTarget CSSStyleSheet Range StaticRange ToggleEvent XPathEvaluator MutationObserver SubmitEvent FormDataEvent CommandEvent CustomElementRegistry";
+    const CONSTRUCTIBLE: &str = "UIEvent MouseEvent KeyboardEvent InputEvent FocusEvent PointerEvent WheelEvent CustomEvent PopStateEvent HashChangeEvent PageTransitionEvent ProgressEvent CloseEvent Document DocumentFragment Text Comment EventTarget CSSStyleSheet Range StaticRange ToggleEvent XPathEvaluator MutationObserver SubmitEvent FormDataEvent CommandEvent CustomElementRegistry";
     const ILLEGAL: &str = "Node Element HTMLDocument ShadowRoot SVGElement SVGSVGElement MathMLElement CharacterData Attr DocumentType CDATASection ProcessingInstruction NodeList HTMLCollection DOMTokenList NamedNodeMap CSSStyleDeclaration CSSRule StyleSheet MediaList MutationRecord HTMLUnknownElement CSSRuleList StyleSheetList CSSStyleRule CSSImportRule TextTrackCueList TextTrack DOMImplementation XMLDocument AbstractRange NodeRange XPathExpression XPathResult ValidityState HTMLFormControlsCollection RadioNodeList HTMLOptionsCollection ElementInternals CustomStateSet FragmentDirective CSSPseudoElement";
     let got = page_json(
         PAGE,
