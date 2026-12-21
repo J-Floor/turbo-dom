@@ -13427,6 +13427,7 @@ fn install_engine_body(scope: &mut v8::PinScope, mut tree: Tree) {
         screen_orientation_active,
     );
     run_js(scope, include_str!("screen.js"));
+    run_js(scope, include_str!("css_namespace.js"));
     user_activation_gates::install(scope);
     view_transitions::install(scope);
     selection::install(scope);
@@ -16593,6 +16594,9 @@ mod form_outputs_tests;
 #[cfg(test)]
 #[path = "animations_tests.rs"]
 mod animations_tests;
+#[cfg(test)]
+#[path = "css_namespace_tests.rs"]
+mod css_namespace_tests;
 #[cfg(test)]
 #[path = "drag_event_tests.rs"]
 mod drag_event_tests;

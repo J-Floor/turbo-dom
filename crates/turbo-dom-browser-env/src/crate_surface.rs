@@ -167,9 +167,9 @@ pub const ENGINE_NAMESPACE_PARAM: &str = "__tsNs";
 ///   Without this hook the getters fall back to the #606 axis-aligned rect seam
 ///   (`getBoundingClientRect` + computed border), which the bare binding leaves at a zero rect.
 /// - `cssSupports(text)` / `cssSupportsProperty(property, value)`: the cascade's
-///   declaration grammar, for an embedder's `CSS.supports()`. String coercion of the
-///   arguments goes through a private `String` primordial captured at install
-///   (miaskiewicz/turbo-dom#322, #370).
+///   declaration grammar, behind the binding's own `CSS.supports()` (and an embedder's
+///   replacement of it). String coercion of the arguments goes through a private
+///   `String` primordial captured at install (miaskiewicz/turbo-dom#322, #370).
 /// - `resolveTransform(text, element, fontSizePx)` (internal, set by the binding's
 ///   engine scripts, not an embedder knob): the pre-resolved `matrix()` /
 ///   `matrix3d()` / `none` serialization of a `transform` declaration under an element's
