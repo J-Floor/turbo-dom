@@ -142,4 +142,22 @@
   }, 0);
   rejecting('exitPictureInPicture', prefix => new DOMExceptionType(prefix + 'There is no Picture-in-Picture element in this document.', 'InvalidStateError'));
   method(proto, 'exitPointerLock', function () { check(this); native('exitPointerLock', this); }, 0);
+  // Document.hasFocus() (HTML "has focus steps"): the page counts as system-focused, as a foreground
+  // tab does, so a document has focus when it has a browsing context and every frame element between
+  // it and the top document is its parent's active element. A document without a browsing context
+  // (a DOMParser result, a retired frame) never does.
+  const activeOf = Object.getOwnPropertyDescriptor(proto, 'activeElement').get;
+  const ownerOf = Object.getOwnPropertyDescriptor(g.Node.prototype, 'ownerDocument').get;
+  method(proto, 'hasFocus', function () {
+    check(this);
+    for (let document = this; ;) {
+      const view = document.defaultView;
+      if (view === null || view === undefined) return false;
+      const frame = view.frameElement;
+      if (frame === null || frame === undefined) return true;
+      const parent = apply(ownerOf, frame, []);
+      if (parent === null || apply(activeOf, parent, []) !== frame) return false;
+      document = parent;
+    }
+  }, 0);
 })();

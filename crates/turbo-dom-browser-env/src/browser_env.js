@@ -3014,6 +3014,12 @@
       constructor(type,init={}){if(!arguments.length)throw new TypeError('A type is required');super(type,init);init=init||{};$call($wmSet,hashStates,this,{oldURL:stringValue(init.oldURL),newURL:stringValue(init.newURL)});}
     }
     readonly(HashChangeEvent.prototype,hashStates,['oldURL','newURL']);tagEvent(HashChangeEvent,'HashChangeEvent');
+    // PageTransitionEvent (pageshow / pagehide): `persisted` is a WebIDL boolean, default false.
+    var pageTransitionStates=new WeakMap();
+    class PageTransitionEvent extends Event {
+      constructor(type,init={}){if(!arguments.length)throw new TypeError('A type is required');super(type,init);init=init||{};$call($wmSet,pageTransitionStates,this,{persisted:!!init.persisted});}
+    }
+    readonly(PageTransitionEvent.prototype,pageTransitionStates,['persisted']);tagEvent(PageTransitionEvent,'PageTransitionEvent');
     // ProgressEvent (FileReader/XHR) and CloseEvent (WebSocket).
     var progressStates=new WeakMap(), closeStates=new WeakMap();
     // ProgressEventInit loaded/total are restricted doubles in Chrome 156.
@@ -3203,9 +3209,9 @@
     tagEvent(CompositionEvent,'CompositionEvent');
     // Use the native class bridge for actual implementations, preserving private
     // records and subclass new.target rather than replacing Function.toString.
-    [Touch,TouchList,TouchEvent,UIEvent,MouseEvent,KeyboardEvent,InputEvent,FocusEvent,PointerEvent,WheelEvent,DragEvent,CustomEvent,PopStateEvent,HashChangeEvent,ProgressEvent,CloseEvent,InstallResultEvent,CompositionEvent,ClipboardEvent].forEach(function(implementation){var name=implementation.name,constructor=__ns.makeNativeFunction?__ns.makeNativeFunction(implementation,name,name==='TouchList'?0:1,true,true):implementation;constructor.prototype=implementation.prototype;Object.defineProperty(constructor.prototype,'constructor',{value:constructor,writable:true,configurable:true});Object.defineProperty(constructor,'prototype',{writable:false});Object.keys(implementation).forEach(function(key){Object.defineProperty(constructor,key,Object.getOwnPropertyDescriptor(implementation,key));});Object.defineProperty(g,name,{value:constructor,writable:true,configurable:true,enumerable:false});});
+    [Touch,TouchList,TouchEvent,UIEvent,MouseEvent,KeyboardEvent,InputEvent,FocusEvent,PointerEvent,WheelEvent,DragEvent,CustomEvent,PopStateEvent,HashChangeEvent,PageTransitionEvent,ProgressEvent,CloseEvent,InstallResultEvent,CompositionEvent,ClipboardEvent].forEach(function(implementation){var name=implementation.name,constructor=__ns.makeNativeFunction?__ns.makeNativeFunction(implementation,name,name==='TouchList'?0:1,true,true):implementation;constructor.prototype=implementation.prototype;Object.defineProperty(constructor.prototype,'constructor',{value:constructor,writable:true,configurable:true});Object.defineProperty(constructor,'prototype',{writable:false});Object.keys(implementation).forEach(function(key){Object.defineProperty(constructor,key,Object.getOwnPropertyDescriptor(implementation,key));});Object.defineProperty(g,name,{value:constructor,writable:true,configurable:true,enumerable:false});});
     [TouchEvent,MouseEvent,KeyboardEvent,InputEvent,FocusEvent,CompositionEvent].forEach(function(implementation){Object.setPrototypeOf(g[implementation.name],g.UIEvent);});
-    [UIEvent,CustomEvent,PopStateEvent,HashChangeEvent,ProgressEvent,CloseEvent,InstallResultEvent,ClipboardEvent].forEach(function(implementation){Object.setPrototypeOf(g[implementation.name],Event);});
+    [UIEvent,CustomEvent,PopStateEvent,HashChangeEvent,PageTransitionEvent,ProgressEvent,CloseEvent,InstallResultEvent,ClipboardEvent].forEach(function(implementation){Object.setPrototypeOf(g[implementation.name],Event);});
     [PointerEvent,WheelEvent,DragEvent].forEach(function(implementation){Object.setPrototypeOf(g[implementation.name],g.MouseEvent);});
     // document.createEvent: html_reflections.js (turbo-dom#341).
     // The installer captures and deletes this function before guest execution.

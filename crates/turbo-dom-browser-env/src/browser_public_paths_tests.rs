@@ -417,6 +417,55 @@ fn public_nested_frame_focus_blurs_leaf_and_clears_ancestor_chain() {
     });
 }
 
+/// `Document.hasFocus()`: the page counts as focused (a foreground tab); a framed document has focus
+/// only while its frame element is the parent's active element all the way up; a document without a
+/// browsing context never does (Chrome, and jsdom 31's `hasFocusSteps`).
+#[test]
+fn public_document_has_focus_follows_the_frame_focus_chain() {
+    with_page(|scope| {
+        assert_eq!(
+            json(
+                scope,
+                r#"(() => {
+          const outside=document.createElement('input'),frame=document.createElement('iframe');document.body.append(outside,frame);
+          const child=frame.contentDocument,leaf=child.createElement('input');child.body.appendChild(leaf);
+          const idle=[document.hasFocus(),child.hasFocus()];
+          leaf.focus();const inside=[document.hasFocus(),child.hasFocus()];
+          outside.focus();const away=[document.hasFocus(),child.hasFocus()];
+          const detached=[document.implementation.createHTMLDocument('').hasFocus(),new DOMParser().parseFromString('<p>x</p>','text/html').hasFocus()];
+          let brand;try{Document.prototype.hasFocus.call({})}catch(error){brand=error instanceof TypeError}
+          const descriptor=Object.getOwnPropertyDescriptor(Document.prototype,'hasFocus');
+          return JSON.stringify([idle,inside,away,detached,brand,descriptor.enumerable,descriptor.writable,descriptor.value.length,descriptor.value.name]);
+        })()"#
+            ),
+            r#"[[true,false],[true,true],[true,false],[false,false],true,true,true,0,"hasFocus"]"#
+        );
+    });
+}
+
+/// `PageTransitionEvent` (pageshow / pagehide): `persisted` is a WebIDL boolean defaulting to false,
+/// the event is an untrusted `Event`, and a listener sees the dispatched instance unchanged.
+#[test]
+fn public_page_transition_event_carries_persisted() {
+    with_page(|scope| {
+        assert_eq!(
+            json(
+                scope,
+                r#"(() => {
+          const shown=new PageTransitionEvent('pageshow',{persisted:true}),plain=new PageTransitionEvent('pagehide'),coerced=new PageTransitionEvent('pageshow',{persisted:'yes',bubbles:true});
+          const seen=[];addEventListener('pageshow',event=>seen.push([event===shown,event.persisted]),{once:true});dispatchEvent(shown);
+          let called,missing;try{PageTransitionEvent('pageshow')}catch(error){called=error instanceof TypeError}
+          try{new PageTransitionEvent()}catch(error){missing=error instanceof TypeError}
+          const descriptor=Object.getOwnPropertyDescriptor(PageTransitionEvent.prototype,'persisted');
+          return JSON.stringify([shown.persisted,plain.persisted,coerced.persisted,coerced.bubbles,shown instanceof Event,Object.getPrototypeOf(PageTransitionEvent)===Event,
+            Object.prototype.toString.call(shown),shown.isTrusted,shown.type,plain.type,seen,called,missing,typeof descriptor.get,descriptor.set,PageTransitionEvent.length,PageTransitionEvent.name]);
+        })()"#
+            ),
+            r#"[true,false,true,true,true,true,"[object PageTransitionEvent]",false,"pageshow","pagehide",[[true,true]],true,true,"function",null,1,"PageTransitionEvent"]"#
+        );
+    });
+}
+
 #[test]
 fn public_child_focus_yields_to_reentrant_parent_blur_focus() {
     with_page(|scope| {
