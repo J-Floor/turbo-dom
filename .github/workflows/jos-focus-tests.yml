@@ -46,6 +46,8 @@ jobs:
         run: cargo fmt --all --check
       - name: Focus selector and jsdom-mode tests (button face, clipboard and drag data)
         run: cargo test -p turbo-dom-browser-env --lib --config "$V8_PATCH" --features host-internals,test-support -- focus_selector
+      - name: Document.hasFocus and PageTransitionEvent
+        run: cargo test -p turbo-dom-browser-env --lib --config "$V8_PATCH" --features host-internals,test-support -- public_document_has_focus_follows_the_frame_focus_chain public_page_transition_event_carries_persisted
       - name: Selector perf gate (a focus-free selector skips every transform)
         run: cargo test -p turbo-dom-browser-env --lib --config "$V8_PATCH" --features host-internals,test-support -- transforms_that_cannot_apply_are_skipped_per_selector
       - name: Interest-source selector projection (button:focus stays non-volatile)
