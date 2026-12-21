@@ -375,12 +375,6 @@ fn child_list_mode<'s>(
     shadow_slots::mutation(scope, &native_event);
     html_media::mutation(&native_event);
     let consumer = consumer(scope);
-    #[cfg(test)]
-    eprintln!(
-        "DBG child_list_mode observers={} depth={}",
-        observers.len(),
-        CHILD_LIST_DEPTH.with(|d| d.get())
-    );
     let reactions = custom_elements::reactions_active(scope);
     let skip = smil_fast_path(
         scope,
@@ -1138,12 +1132,6 @@ pub(super) fn flush(scope: &mut v8::PinScope) {
             let consumer = consumer(scope);
             let kind_bit = record_interest_bit(&native_event.event.record);
             let reactions = custom_elements::reactions_active(scope);
-            #[cfg(test)]
-            eprintln!(
-                "DBG flush kind={kind_bit} any={any_interest} reactions={reactions} consumer={} observers={}",
-                consumer.is_some(),
-                observers.len()
-            );
             let wanted = (any_interest & kind_bit) != 0
                 || (kind_bit == INTEREST_CHILD_LIST && CHILD_LIST_DEPTH.with(|d| d.get() != 0))
                 || reactions
