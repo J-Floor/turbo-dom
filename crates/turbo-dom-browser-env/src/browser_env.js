@@ -1918,15 +1918,16 @@
     if(computedStampEqual(before,computedWorldStamp(el)))computedMarkStable(el,stored);
   }
   // Selector-dependent state: the pseudo-classes whose truth is live binding state (form
-  // control state, open popovers, modal dialogs, active view transitions, interest invokers)
+  // control state, the focus, open popovers, modal dialogs, active view transitions, interest
+  // invokers)
   // rather than the tree. A rule using one makes the computation state-dependent (keyed on the
   // live-state epoch; volatile for view-transition and interest state, which bump no epoch)
   // when it matches, or when it could match in another state: its
   // selector with every such pseudo-class (and every non-matching-list function containing one)
   // relaxed to `:is(*)` matches. Relaxing only widens a selector, so a rule that cannot match
   // even relaxed cannot match in any state.
-  var computedStatePattern=/:(?:checked|indeterminate|default|placeholder-shown|read-only|read-write|in-range|out-of-range|valid|invalid|user-valid|user-invalid|enabled|disabled|required|optional|popover-open|modal|open|active-view-transition|active-view-transition-type|interest-source|interest-target)(?![\w-])/i;
-  var computedStateName=/^(?:checked|indeterminate|default|placeholder-shown|read-only|read-write|in-range|out-of-range|valid|invalid|user-valid|user-invalid|enabled|disabled|required|optional|popover-open|modal|open|active-view-transition|active-view-transition-type|interest-source|interest-target)$/i;
+  var computedStatePattern=/:(?:focus|focus-visible|focus-within|checked|indeterminate|default|placeholder-shown|read-only|read-write|in-range|out-of-range|valid|invalid|user-valid|user-invalid|enabled|disabled|required|optional|popover-open|modal|open|active-view-transition|active-view-transition-type|interest-source|interest-target)(?![\w-])/i;
+  var computedStateName=/^(?:focus|focus-visible|focus-within|checked|indeterminate|default|placeholder-shown|read-only|read-write|in-range|out-of-range|valid|invalid|user-valid|user-invalid|enabled|disabled|required|optional|popover-open|modal|open|active-view-transition|active-view-transition-type|interest-source|interest-target)$/i;
   var computedListFunction=/^(?:is|where|has|-webkit-any|matches)$/i;
   var computedRelaxed={__proto__:null},computedRelaxedCount=0;
   // The index of the quote closing the string opened at `index` (escapes skipped).

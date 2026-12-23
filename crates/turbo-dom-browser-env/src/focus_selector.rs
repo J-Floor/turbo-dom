@@ -506,6 +506,32 @@ mod tests {
         });
     }
 
+    /// A computed style that was read before the focus moved is not kept, for the focused element,
+    /// what is below its ancestors, and what only a list or `:not()` ties to the focus.
+    #[test]
+    fn a_computed_style_that_was_read_follows_the_focus() {
+        let rules = "#b:focus{color:rgb(1, 0, 0)} #b:focus-visible{top:1px} .c:focus-within .s{color:rgb(2, 0, 0)} \
+            .c:not(:focus-within) .n{color:rgb(3, 0, 0)} .c:has(:is(a, :focus)) .h{color:rgb(4, 0, 0)}";
+        let html = format!(
+            "<!doctype html><style>body{{color:rgb(0, 0, 0)}} button{{color:rgb(0, 0, 0);top:0}} {rules}</style>\
+             <div class=c><button id=b>x</button><i class=s><u>y</u></i><i class=n></i><i class=h></i></div>"
+        );
+        with_html(&html, |scope| {
+            let out = eval(
+                scope,
+                r#"(() => {
+                  const b = document.getElementById('b');
+                  const state = () => ['#b', '.s', '.s u', '.n', '.h'].map((selector) => getComputedStyle(document.querySelector(selector)).color.slice(4, 5)).join('') + getComputedStyle(b).top;
+                  const log = [state()];
+                  b.focus(); log.push(state());
+                  b.blur(); log.push(state());
+                  return log.join('|');
+                })()"#,
+            );
+            assert_eq!(out, "000300px|122041px|000300px");
+        });
+    }
+
     #[test]
     fn focus_changes_bump_the_style_state_epoch() {
         with_page(|scope| {
