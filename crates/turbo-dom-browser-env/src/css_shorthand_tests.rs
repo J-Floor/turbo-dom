@@ -102,3 +102,44 @@ fn inline_style_shorthands_expand_and_serialize_like_chrome156() {
         failures.join("\n")
     );
 }
+
+/// jsdom 30.1.2's spelling of specified values under [`ComputedStyleMode::Jsdom`], by every way
+/// a value is set and read; Chrome's before the mode is chosen and after it is left.
+#[test]
+fn specified_values_have_the_chosen_librarys_spelling() {
+    super::tests::init_v8();
+    let isolate = &mut crate::browser_env::tests::new_isolate();
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+    crate::browser_env::install_with_html_checked(
+        scope,
+        "<!doctype html><body><style id=s></style></body>",
+    );
+    let read = r#"[['width','33.33333333333333%'],['gridTemplateColumns','minmax(0, 1fr)'],['margin','0 1.23456789em'],['transform','translate(0, 0)']].map(([key, value]) => {
+        const name = key.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
+        const property = document.createElement('div'); property.style[key] = value;
+        const method = document.createElement('div'); method.style.setProperty(name, value);
+        const attribute = document.createElement('div'); attribute.setAttribute('style', name + ': ' + value);
+        const sheet = document.getElementById('s'); sheet.textContent = 'p {' + name + ': ' + value + '}';
+        const texts = [property.style[key], method.style.getPropertyValue(name), attribute.style[key], sheet.sheet.cssRules[0].style[key]];
+        const same = texts.every((text) => text === texts[0]) && property.style.cssText === name + ': ' + texts[0] + ';';
+        return same ? texts[0] : JSON.stringify(texts) + property.style.cssText;
+    }).join('|')"#;
+    let mut evaluate = |mode: Option<ComputedStyleMode>| {
+        if let Some(mode) = mode {
+            set_computed_style_mode(scope, mode);
+        }
+        let code = v8::String::new(scope, read).unwrap();
+        let script = v8::Script::compile(scope, code, None).unwrap();
+        script.run(scope).unwrap().to_rust_string_lossy(scope)
+    };
+    let chrome = "33.3333%|minmax(0px, 1fr)|0px 1.23457em|translate(0px, 0px)";
+    assert_eq!(evaluate(None), chrome);
+    assert_eq!(
+        evaluate(Some(ComputedStyleMode::Jsdom)),
+        "33.33333333333333%|minmax(0, 1fr)|0px 1.23456789em|translate(0, 0)"
+    );
+    assert_eq!(evaluate(Some(ComputedStyleMode::Chrome)), chrome);
+    reset();
+}

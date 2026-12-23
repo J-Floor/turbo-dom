@@ -2846,18 +2846,27 @@ pub fn set_touch_event_mode(scope: &mut v8::PinScope, mode: TouchEventMode) {
     );
 }
 
-/// Serialization compatibility for computed text-decoration (other properties retain Chrome semantics).
+/// Serialization compatibility for the embedder's DOM library: computed text-decoration, and
+/// the spelling of specified values (`element.style`, style rules). Other computed values
+/// retain Chrome semantics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ComputedStyleMode {
     /// Chrome computed-value serialization (the default).
     #[default]
     Chrome,
-    /// Preserve the declared text-decoration shorthand, as jsdom does.
+    /// Preserve the declared text-decoration shorthand, every digit of a specified number and
+    /// the authored text of the values jsdom does not parse (`minmax(0, 1fr)`), as jsdom does.
     Jsdom,
 }
 
 /// Set the current realm's computed-style serialization mode, independently of CSS/media switches.
 pub fn set_computed_style_mode(scope: &mut v8::PinScope, mode: ComputedStyleMode) {
+    use turbo_dom_parser::rtdom::css_shorthand::Spelling;
+    let spelling = match mode {
+        ComputedStyleMode::Chrome => Spelling::Chrome,
+        ComputedStyleMode::Jsdom => Spelling::Jsdom,
+    };
+    css_shorthand::set_spelling(scope, spelling);
     run_js(
         scope,
         match mode {

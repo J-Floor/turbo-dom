@@ -17,6 +17,7 @@ mod longhand;
 mod math;
 mod serialize;
 mod shape;
+mod spelling;
 mod table;
 
 pub use block::{
@@ -25,6 +26,7 @@ pub use block::{
 };
 use components::{components, has_substitution, substitution_text, CSS_WIDE};
 pub use longhand::{longhand_value, longhand_value_css, Spelled};
+pub use spelling::{with_spelling, Spelling};
 pub use table::{is_shorthand, longhands};
 
 /// One longhand a shorthand sets.

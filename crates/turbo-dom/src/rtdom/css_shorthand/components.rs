@@ -4,6 +4,7 @@
 //! types the shorthand grammars test them against.
 use super::super::color::canonicalize_color;
 use super::super::css_values::css_number;
+use super::spelling::number_text;
 use cssparser::{Parser, ParserInput, Token};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -213,8 +214,12 @@ pub(super) fn quoted(text: &str) -> String {
     out
 }
 
-fn dimension_text(value: f32, unit: &str) -> String {
-    format!("{}{}", css_number(value), unit.to_ascii_lowercase())
+fn dimension_text(source: &str, value: f32, unit: &str) -> String {
+    format!(
+        "{}{}",
+        number_text(source, unit, value),
+        unit.to_ascii_lowercase()
+    )
 }
 
 /// Blink keeps the authored percentage digits; the tokenizer pre-divides by 100.
@@ -322,16 +327,17 @@ fn read(input: &mut Parser<'_, '_>, out: &mut Vec<Comp>) -> Option<()> {
             Token::Number {
                 value, int_value, ..
             } => Comp {
-                text: css_number(value),
+                text: number_text(input.slice_from(start), "", value),
                 kind: Kind::Number {
                     value,
                     integer: int_value.is_some(),
                 },
             },
             Token::Percentage { unit_value, .. } => {
-                let percent = percent_of(input.slice_from(start), unit_value);
+                let source = input.slice_from(start);
+                let percent = percent_of(source, unit_value);
                 Comp {
-                    text: format!("{}%", css_number(percent)),
+                    text: format!("{}%", number_text(source, "%", percent)),
                     kind: Kind::Percentage(percent),
                 }
             }
@@ -340,7 +346,7 @@ fn read(input: &mut Parser<'_, '_>, out: &mut Vec<Comp>) -> Option<()> {
                 // clamps it (`3.40282e+38px`), never infinite (which would read `0px`).
                 let value = value.clamp(-f32::MAX, f32::MAX);
                 Comp {
-                    text: dimension_text(value, &unit),
+                    text: dimension_text(input.slice_from(start), value, &unit),
                     kind: Kind::Dimension {
                         value,
                         unit: unit.to_ascii_lowercase(),

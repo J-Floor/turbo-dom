@@ -2809,7 +2809,7 @@
   // and a media list applies only when one of its items is exactly `screen` (jsdom's
   // forEachMatchingSheetRuleOfElement); an @import also applies with no media list.
   var computedStyleJsdom=false;
-  __ns.setComputedStyleMode=function(mode){var next=mode==='jsdom';if(next===computedStyleJsdom)return;computedStyleJsdom=next;invalidateComputedStyles();};
+  __ns.setComputedStyleMode=function(mode){var next=mode==='jsdom';if(next===computedStyleJsdom)return;computedStyleJsdom=next;$c.clear(longhandTexts);$c.clear(parsedDeclCache);invalidateComputedStyles();};
   var mediaMode = 'chrome', jsdomHidden = null;
   function jsdomScreen(text){ var items = $c.split(String(text), ','); for (var i = 0; i < items.length; i++) if ($c.trim(items[i]) === 'screen') return true; return false; }
   __ns.setMediaMode = function(mode){
@@ -3982,7 +3982,7 @@ Object.defineProperty(__ns.DOMException,Symbol.hasInstance,{value:function(value
   // A longhand's value as Chrome spells it (turbo-dom#97): [text, raw] or null. rtdom's grammar
   // admits (or rejects) and spells the longhands it knows; any other value the stylesheet
   // grammar admits, rtdom spells context-free. `raw` is the stylesheet grammar's text.
-  function longhandText(name,value){var key=name+'\u0000'+value,cached=$c.get(longhandTexts,key);if(cached!==undefined)return cached;var raw=parseLonghandText(name,value),result=raw===null?null:[raw,raw];if(cssShorthand&&$c.slice(name,0,2)!=='--'){var spelled=cssShorthand('longhand',name,value);if(spelled[0]==='valid')result=[spelled[1],raw===null?spelled[1]:raw];else if(spelled[0]==='invalid')result=null;else if(raw!==null)result=[spelled[1],raw];else if(spelled[1]!==value&&parseLonghandText(name,spelled[1])!==null)result=[spelled[1],spelled[1]];}if($mapSize(longhandTexts)>=4096)$c.clear(longhandTexts);$c.set(longhandTexts,key,result);return result;}
+  function longhandText(name,value){var key=name+'\u0000'+value,cached=$c.get(longhandTexts,key);if(cached!==undefined)return cached;var raw=parseLonghandText(name,value),result=raw===null?null:[raw,raw];if(cssShorthand&&$c.slice(name,0,2)!=='--'){var spelled=cssShorthand('longhand',name,value);if(spelled[0]==='valid')result=[spelled[1],raw===null?spelled[1]:raw];else if(spelled[0]==='invalid')result=null;else if(raw!==null)result=[spelled[1],raw];else{var normal=computedStyleJsdom?cssShorthand('longhand',name,value,true)[1]:spelled[1];if(normal!==value&&parseLonghandText(name,normal)!==null)result=[spelled[1],normal];}}if($mapSize(longhandTexts)>=4096)$c.clear(longhandTexts);$c.set(longhandTexts,key,result);return result;}
   // A var() / env() value is accepted at parse time once the native parser kept it; Typed OM
   // has no typed reading of it (turbo-dom#162).
   function deferredCssText(text){return $c.test(/(^|[^-\w])(var|env|if)\(/i,text);}

@@ -15,6 +15,7 @@ use super::grammar::{
     EAST_ASIAN, FONT_SIZES, LIGATURES, NUMERIC, STRETCHES,
 };
 use super::shape::shape_with_box;
+use super::spelling::keeps_authored;
 
 /// A longhand value's spelling.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1184,12 +1185,19 @@ fn longhand_value_trimmed(name: &str, trimmed: &str, substitution: fn(&str) -> S
     if comps.is_empty() {
         return Spelled::Invalid;
     }
+    let spelled = |text: String| {
+        if keeps_authored(name, &comps) {
+            trimmed.to_owned()
+        } else {
+            text
+        }
+    };
     match grammar_of(name) {
         Some((parse, strict)) => match parse(&comps) {
-            Some(text) => Spelled::Valid(text),
+            Some(text) => Spelled::Valid(spelled(text)),
             None if strict || has_shape(&comps) => Spelled::Invalid,
-            None => Spelled::Unchecked(generic(name, &comps)),
+            None => Spelled::Unchecked(spelled(generic(name, &comps))),
         },
-        None => Spelled::Unchecked(generic(name, &comps)),
+        None => Spelled::Unchecked(spelled(generic(name, &comps))),
     }
 }
