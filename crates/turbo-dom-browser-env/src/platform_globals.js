@@ -60,16 +60,18 @@
     wsAdd = WeakSet.prototype.add,
     wsHas = WeakSet.prototype.has;
   // Keep host-provided constructors and accessor-backed providers without invoking getters.
-  let decoderOwner = g, hostDecoder;
-  while (decoderOwner && !hostDecoder) {
-    hostDecoder = getOwnPropertyDescriptor(decoderOwner, 'TextDecoder');
-    if (!hostDecoder) decoderOwner = getPrototypeOf(decoderOwner);
-  }
-  const keepHostDecoder = !!hostDecoder && (
-    typeof hostDecoder.value === 'function' || getOwnPropertyDescriptor(hostDecoder, 'get') !== undefined ||
-    getOwnPropertyDescriptor(hostDecoder, 'set') !== undefined ||
-    (decoderOwner === g && !hostDecoder.configurable)
-  );
+  const keepsHost = (name) => {
+    let owner = g, own;
+    while (owner && !own) {
+      own = getOwnPropertyDescriptor(owner, name);
+      if (!own) owner = getPrototypeOf(owner);
+    }
+    return !!own && (
+      typeof own.value === 'function' || getOwnPropertyDescriptor(own, 'get') !== undefined ||
+      getOwnPropertyDescriptor(own, 'set') !== undefined || (owner === g && !own.configurable)
+    );
+  };
+  const keepHostDecoder = keepsHost('TextDecoder'), keepHostEncoder = keepsHost('TextEncoder');
   // Typed-array / DataView instance getters, captured so `decode`'s BufferSource read never touches
   // a page-patched prototype getter.
   const TAproto = getPrototypeOf(Uint8.prototype);
@@ -528,7 +530,7 @@
     return { read, written };
   }, 2);
   tag(TE, 'TextEncoder');
-  iface(TextEncoderImpl, 'TextEncoder', 0);
+  if (!keepHostEncoder) iface(TextEncoderImpl, 'TextEncoder', 0);
 
   // ---------------- TextDecoder ----------------
   // The one supported encoding family (UTF-8 labels per the Encoding Standard); any other label is

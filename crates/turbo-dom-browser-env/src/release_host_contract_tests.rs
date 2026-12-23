@@ -265,6 +265,27 @@ fn platform_install_preserves_host_text_decoder() {
 }
 
 #[test]
+fn platform_install_preserves_host_text_encoder() {
+    tests::init_v8();
+    let isolate = &mut tests::new_isolate();
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+    crate::browser_env::run_js_checked(
+        scope,
+        "globalThis.hostEncoder = class TextEncoder {}; globalThis.TextEncoder = hostEncoder;",
+    );
+    crate::browser_env::install_independent_html_checked(scope, "<!doctype html><body>");
+    assert_script(scope, "TextEncoder === hostEncoder");
+    let global = context.global(scope);
+    bind_method(scope, global, "__urlNative", native_url_dispatch);
+    crate::browser_env::run_js_checked(scope, include_str!("platform_globals.js"));
+    assert_script(scope, "TextEncoder === hostEncoder");
+    branch_coverage::save(scope);
+    reset();
+}
+
+#[test]
 fn platform_install_keeps_accessor_and_inherited_decoder_providers() {
     tests::init_v8();
     let isolate = &mut tests::plain_isolate();
