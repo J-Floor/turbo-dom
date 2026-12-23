@@ -75,22 +75,13 @@ fn same_parsed_value(name: &str, left: &str, right: &str) -> bool {
     }
 }
 
-/// The realm's spelling of specified values; Chrome's until the embedder chooses one.
-struct RealmSpelling(Spelling);
-
-pub(super) fn set_spelling(scope: &mut v8::PinScope, spelling: Spelling) {
-    scope
-        .get_current_context()
-        .set_slot(std::rc::Rc::new(RealmSpelling(spelling)));
-}
-
 fn native(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, rv: v8::ReturnValue) {
     // browser_env.js asks for Chrome's spelling (`true` last) of a value it has to parse again.
     let chrome = args.get(3).is_true();
-    let realm = scope.get_current_context().get_slot::<RealmSpelling>();
-    let spelling = realm
-        .filter(|_| !chrome)
-        .map_or_else(Spelling::default, |realm| realm.0);
+    let spelling = match computed_style_mode(scope.get_current_context()) {
+        ComputedStyleMode::Jsdom if !chrome => Spelling::Jsdom,
+        _ => Spelling::Chrome,
+    };
     with_spelling(spelling, || operate(scope, args, rv));
 }
 

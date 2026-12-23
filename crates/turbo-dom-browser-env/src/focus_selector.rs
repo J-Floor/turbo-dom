@@ -865,6 +865,53 @@ mod tests {
         });
     }
 
+    /// jsdom 30.1.2 and happy-dom 21.0.4 move the focus to the body without an event; an element
+    /// that stays (disabled, hidden) keeps the focus and gets its events when another takes it.
+    #[test]
+    fn jsdom_mode_takes_the_focus_of_a_removed_element_without_events() {
+        let read = r#"(() => {
+          const ways = {
+            remove: (box, node) => node.remove(), removeChild: (box, node) => box.firstChild.removeChild(node),
+            replaceChildren: (box) => box.firstChild.replaceChildren(), innerHTML: (box) => { box.firstChild.innerHTML = ''; },
+            parent: (box) => box.remove(), move: (box, node) => box.append(node), disabled: (box, node) => { node.disabled = true; },
+          };
+          const events = [];
+          for (const type of ['blur', 'focusout']) document.addEventListener(type, () => events.push(type), true);
+          return Object.entries(ways).map(([name, run]) => {
+            document.body.innerHTML = '<div><p><button id=b></button></p></div><input id=i>';
+            const node = document.getElementById('b'); node.focus(); events.length = 0;
+            run(document.body.firstChild, node);
+            const at = document.activeElement.localName, now = events.join('+');
+            document.getElementById('i').focus();
+            return name + ':' + at + ':' + now + ':' + events.join('+');
+          }).join(' ');
+        })()"#;
+        let removals = [
+            "remove",
+            "removeChild",
+            "replaceChildren",
+            "innerHTML",
+            "parent",
+            "move",
+        ];
+        let expected = |seen: &str| {
+            let mut rows = removals
+                .map(|name| format!("{name}:body:{seen}:{seen}"))
+                .to_vec();
+            rows.push("disabled:button::blur+focusout".into());
+            rows.join(" ")
+        };
+        for (mode, seen) in [
+            (ComputedStyleMode::Chrome, "blur+focusout"),
+            (ComputedStyleMode::Jsdom, ""),
+        ] {
+            with_page(|scope| {
+                set_computed_style_mode(scope, mode);
+                assert_eq!(eval(scope, read), expected(seen), "{mode:?}");
+            });
+        }
+    }
+
     const EVENT_DATA: &str = r#"(() => {
       const plain = { getData: () => 'x' };
       const real = new DataTransfer();

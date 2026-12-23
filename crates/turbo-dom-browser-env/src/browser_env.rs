@@ -2848,7 +2848,8 @@ pub fn set_touch_event_mode(scope: &mut v8::PinScope, mode: TouchEventMode) {
 
 /// Serialization compatibility for the embedder's DOM library: computed text-decoration, and
 /// the spelling of specified values (`element.style`, style rules). Other computed values
-/// retain Chrome semantics.
+/// retain Chrome semantics. It also decides whether a removed element that had the focus gets
+/// its `blur` and `focusout`: it does in Chrome, and does not in jsdom and happy-dom.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ComputedStyleMode {
     /// Chrome computed-value serialization (the default).
@@ -2859,14 +2860,19 @@ pub enum ComputedStyleMode {
     Jsdom,
 }
 
+struct RealmStyleMode(ComputedStyleMode);
+
+fn computed_style_mode(context: v8::Local<v8::Context>) -> ComputedStyleMode {
+    context
+        .get_slot::<RealmStyleMode>()
+        .map_or_else(ComputedStyleMode::default, |realm| realm.0)
+}
+
 /// Set the current realm's computed-style serialization mode, independently of CSS/media switches.
 pub fn set_computed_style_mode(scope: &mut v8::PinScope, mode: ComputedStyleMode) {
-    use turbo_dom_parser::rtdom::css_shorthand::Spelling;
-    let spelling = match mode {
-        ComputedStyleMode::Chrome => Spelling::Chrome,
-        ComputedStyleMode::Jsdom => Spelling::Jsdom,
-    };
-    css_shorthand::set_spelling(scope, spelling);
+    scope
+        .get_current_context()
+        .set_slot(std::rc::Rc::new(RealmStyleMode(mode)));
     run_js(
         scope,
         match mode {
@@ -5483,6 +5489,10 @@ fn focus_removal_start<'s>(
     }
     if let Some(document) = document_stream::focus_child_document(scope, node) {
         retire_frame_focus(scope, document);
+        return None;
+    }
+    let realm = node.get_creation_context(scope);
+    if realm.is_some_and(|realm| computed_style_mode(realm) == ComputedStyleMode::Jsdom) {
         return None;
     }
     focus_removal_event(scope, node, "blur");
