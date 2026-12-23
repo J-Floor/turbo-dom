@@ -157,12 +157,11 @@ fn pseudo_ranges<'i, 't>(
     let mut colon = None;
     let mut double_colon = false;
     while !input.is_exhausted() {
-        let position = input.position().byte_index();
         let token = input.next_including_whitespace_and_comments()?.clone();
         match token {
             Token::Colon => {
                 double_colon = colon.is_some();
-                colon = if double_colon { None } else { Some(position) };
+                colon = (!double_colon).then(|| css_selector_syntax::colon_start(input));
             }
             Token::Ident(name) => {
                 let pseudo = if name.eq_ignore_ascii_case("interest-source") {
@@ -444,7 +443,11 @@ mod host_projection_tests {
         context.set_slot(std::rc::Rc::new(InterestHook(v8::Weak::new(
             scope, callback,
         ))));
-        for source in [":interest-source", ":is(:interest-s\\6furce)"] {
+        for source in [
+            ":interest-source",
+            ":is(:interest-s\\6furce)",
+            "[id]:interest-source",
+        ] {
             set_engaged(scope, false);
             let inactive = prepare_selector(scope, document, source).unwrap();
             assert!(inactive.is_volatile());

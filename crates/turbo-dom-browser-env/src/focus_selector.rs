@@ -123,11 +123,10 @@ fn ranges<'i, 't>(
     let mut colon = None;
     let mut double = false;
     while !input.is_exhausted() {
-        let at = input.position().byte_index();
         match input.next_including_whitespace_and_comments()?.clone() {
             Token::Colon => {
                 double = colon.is_some();
-                colon = if double { None } else { Some(at) };
+                colon = (!double).then(|| css_selector_syntax::colon_start(input));
             }
             Token::Ident(name) => {
                 if let (false, Some(start), Some(kind)) = (double, colon, focus_kind(&name)) {
@@ -477,6 +476,33 @@ mod tests {
             assert_eq!(&parts[2..5], ["true", "true", "2"]);
             assert_eq!(parts[5], "inp,false,false,true,true,false");
             assert_eq!(parts[6], "none,false,false,false,false,false");
+        });
+    }
+
+    #[test]
+    fn focus_selectors_follow_an_attribute_selector() {
+        let html = "<!doctype html><style>[data-x]{display:none} \
+            [data-c]:hover [data-x],[data-c]:focus-within [data-x]{display:flex}</style>\
+            <div id=c data-c><button id=b data-b='1'>x</button><span id=s data-x>y</span></div>";
+        with_html(html, |scope| {
+            let out = eval(
+                scope,
+                r#"(() => {
+                  const $ = (id) => document.getElementById(id);
+                  const state = () => [
+                    $('c').matches('[data-c]:focus-within'), $('b').matches('button[data-b="1"]:focus'),
+                    $('b').matches('[id][data-b]:focus-visible'), $('s').matches('[data-c]:focus-within [data-x]'),
+                    $('s').matches('[data-c]:not([data-c]:focus-within) [data-x]'),
+                    getComputedStyle($('s')).display,
+                  ].join();
+                  const log = [state()];
+                  $('b').focus(); log.push(state());
+                  $('b').blur(); log.push(state());
+                  return log.join('|');
+                })()"#,
+            );
+            let away = "false,false,false,false,true,none";
+            assert_eq!(out, format!("{away}|true,true,true,true,false,flex|{away}"));
         });
     }
 

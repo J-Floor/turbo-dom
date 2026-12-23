@@ -9,11 +9,10 @@ fn ranges<'i, 't>(
     let mut colon = None;
     let mut double = false;
     while !input.is_exhausted() {
-        let at = input.position().byte_index();
         match input.next_including_whitespace_and_comments()?.clone() {
             Token::Colon => {
                 double = colon.is_some();
-                colon = if double { None } else { Some(at) };
+                colon = (!double).then(|| css_selector_syntax::colon_start(input));
             }
             Token::Ident(name) => {
                 if !double && name.eq_ignore_ascii_case("target") {
@@ -128,6 +127,8 @@ mod tests {
         let second = tree.get_element_by_id("two").unwrap();
         let one = project(&tree, root, ":target", "http://example.test/#one");
         assert_eq!(tree.query_selector(&one), Some(first));
+        let attribute = project(&tree, root, "[id]:target", "http://example.test/#one");
+        assert_eq!(tree.query_selector(&attribute), Some(first));
         let two = project(&tree, root, ":target", "http://example.test/#two");
         assert_eq!(tree.query_selector(&two), Some(second));
         let detached = tree.create_element("div");

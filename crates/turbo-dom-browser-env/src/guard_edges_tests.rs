@@ -58,6 +58,24 @@ fn forgiving_lists_drop_invalid_popover_open_branches() {
     );
 }
 
+/// A state pseudo-class right after an attribute selector: the selector engine gets the
+/// attribute selector whole, and the state in place of the pseudo-class only.
+#[test]
+fn state_pseudo_classes_follow_an_attribute_selector() {
+    assert_eq!(
+        page_json(
+            "<!doctype html><div id=p popover=manual data-a=1></div><dialog id=d data-a=1></dialog>\
+             <form id=f data-a=1><input id=i data-a='[:invalid]' data-b required></form>",
+            "(() => { const $ = id => document.getElementById(id); \
+             const read = () => ['[data-a]:popover-open', '[data-a=\"1\"]:popover-open', 'dialog[data-a]:modal', '[data-a][id]:open', \
+               ':is([data-a]:modal, [data-a]:popover-open)', 'input[data-a][data-b]:invalid', '[data-a]:not([data-b]:invalid)'] \
+               .map(selector => [...document.querySelectorAll(selector)].map(node => node.id).join('')).join(); \
+             const before = read(); $('p').showPopover(); $('d').showModal(); return [before, read()]; })()",
+        ),
+        r#"[",,,,,i,pdf","p,p,d,d,pd,i,pdf"]"#
+    );
+}
+
 fn function<'s>(scope: &mut v8::PinScope<'s, '_>, source: &str) -> v8::Local<'s, v8::Function> {
     let code = v8::String::new(scope, source).unwrap();
     let value = v8::Script::compile(scope, code, None)

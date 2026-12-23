@@ -13,6 +13,13 @@ use std::collections::HashMap;
 
 type Fallible<'i, T = ()> = Result<T, ParseError<'i, ()>>;
 
+/// Where the colon the parser has just returned starts. A position read before that token is
+/// not always its start: cssparser skips a block the caller did not parse (`[data-x]`) only in
+/// the next call, so that position is still inside the brackets. A colon is one byte.
+pub(super) fn colon_start(input: &Parser<'_, '_>) -> usize {
+    input.position().byte_index() - 1
+}
+
 // Plain pseudo-classes Chrome admits in author selectors.
 const CLASSES: &[&str] = &[
     "active",

@@ -482,12 +482,11 @@ fn pseudo_ranges<'i, 't>(
     let mut colon = None;
     let mut double_colon = false;
     while !input.is_exhausted() {
-        let position = input.position().byte_index();
         let token = input.next_including_whitespace_and_comments()?.clone();
         match token {
             Token::Colon => {
                 double_colon = colon.is_some();
-                colon = if double_colon { None } else { Some(position) };
+                colon = (!double_colon).then(|| css_selector_syntax::colon_start(input));
             }
             Token::Ident(ref name) => {
                 if let (false, Some(start)) = (double_colon, colon) {
@@ -499,7 +498,7 @@ fn pseudo_ranges<'i, 't>(
                 double_colon = false;
             }
             Token::Function(_) | Token::ParenthesisBlock => {
-                visit_function_token(input, &token, ranges, position, &mut colon)?;
+                visit_function_token(input, &token, ranges, &mut colon)?;
                 double_colon = false;
             }
             Token::Comment(_) => (),
@@ -519,7 +518,6 @@ fn visit_function_token<'i, 't>(
     input: &mut cssparser::Parser<'i, 't>,
     token: &cssparser::Token<'i>,
     ranges: &mut Vec<(usize, usize, Pseudo)>,
-    position: usize,
     colon: &mut Option<usize>,
 ) -> Result<(), cssparser::ParseError<'i, ()>> {
     use cssparser::Token;
@@ -527,11 +525,12 @@ fn visit_function_token<'i, 't>(
         if colon.is_some() && name.eq_ignore_ascii_case("active-view-transition") {
             return Err(input.new_custom_error(()));
         }
-        if colon.is_some() && name.eq_ignore_ascii_case("active-view-transition-type") {
-            let start = colon.take().unwrap_or(position);
-            let types = input.parse_nested_block(type_list)?;
-            ranges.push((start, input.position().byte_index(), Pseudo::Types(types)));
-            return Ok(());
+        if name.eq_ignore_ascii_case("active-view-transition-type") {
+            if let Some(start) = colon.take() {
+                let types = input.parse_nested_block(type_list)?;
+                ranges.push((start, input.position().byte_index(), Pseudo::Types(types)));
+                return Ok(());
+            }
         }
         if colon.is_some()
             && (name.eq_ignore_ascii_case("is") || name.eq_ignore_ascii_case("where"))
@@ -653,6 +652,8 @@ mod host_projection_tests {
             ":active-view-transition",
             ":is(:active-v\\69 ew-transition)",
             ":active-view-transition-type(example)",
+            "[id]:active-view-transition",
+            "[id]:active-view-transition-type(example)",
         ] {
             let inactive = prepare_selector(scope, document, source).unwrap();
             assert!(inactive.is_volatile());

@@ -582,12 +582,16 @@ fn scope_token_positions(
     positions: &mut Vec<std::ops::Range<usize>>,
 ) {
     loop {
-        let start = input.position().byte_index();
         let Ok(token) = input.next_including_whitespace_and_comments() else {
             break;
         };
         match token.clone() {
-            cssparser::Token::Delim('&') => positions.push(start..input.position().byte_index()),
+            // Counted back from the end: a position read before this token is still inside an
+            // attribute block that comes right before it.
+            cssparser::Token::Delim('&') => {
+                let end = input.position().byte_index();
+                positions.push(end - 1..end);
+            }
             cssparser::Token::Function(_) | cssparser::Token::ParenthesisBlock => {
                 input
                     .parse_nested_block(|nested| {
@@ -2159,6 +2163,7 @@ mod css_scope_controls {
             &selector(".outside :scope .target")
         ));
         assert!(match_for_cascade(&nav, target, &selector("& .target")));
+        assert!(match_for_cascade(&nav, root, &selector("[class]&")));
     }
     #[test]
     fn token_lowering_preserves_quoted_unpaired_units_and_attribute_ampersands() {

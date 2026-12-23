@@ -787,12 +787,11 @@ fn pseudo_ranges<'i, 't>(
     let mut colon = None;
     let mut double_colon = false;
     while !input.is_exhausted() {
-        let position = input.position().byte_index();
         let token = input.next_including_whitespace_and_comments()?.clone();
         match token {
             Token::Colon => {
                 double_colon = colon.is_some();
-                colon = if double_colon { None } else { Some(position) };
+                colon = (!double_colon).then(|| css_selector_syntax::colon_start(input));
             }
             Token::Ident(name) => {
                 if !double_colon && name.eq_ignore_ascii_case("popover-open") {
