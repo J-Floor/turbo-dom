@@ -1161,6 +1161,58 @@ fn host_location_seed_rejects_bad_inputs_and_poisoned_accessors() {
 
 #[cfg(feature = "host-internals")]
 #[test]
+fn host_location_reset_moves_a_kept_page_and_starts_its_history_again() {
+    tests::init_v8();
+    let isolate = &mut tests::new_isolate();
+    v8::scope!(let scope, isolate);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+    install_independent_html_checked(scope, "<!doctype html><body><p id=kept></p></body>");
+    let key = v8::String::new(scope, "document").unwrap();
+    let doc = context.global(scope).get(scope, key.into()).unwrap();
+    let doc = v8::Local::<v8::Object>::try_from(doc).unwrap();
+    assert!(crate::host_internals::seed_primary_document_location(
+        scope,
+        doc,
+        "http://first.test/a"
+    ));
+    let read = "JSON.stringify((()=>{const a=document.createElement('a');a.href='x';return [location.href,location.origin,document.URL,document.baseURI,a.href,history.length,history.state,!!document.getElementById('kept')]})())";
+    evaluate(
+        scope,
+        "history.pushState({n:1},'','/b');history.pushState({n:2},'','/c#h');'ok'",
+    );
+    assert!(crate::host_internals::reset_primary_document_location(
+        scope,
+        doc,
+        "https://second.test:81/dir/page?q"
+    ));
+    let second = r#"["https://second.test:81/dir/page?q","https://second.test:81","https://second.test:81/dir/page?q","https://second.test:81/dir/page?q","https://second.test:81/dir/x",1,null,true]"#;
+    assert_eq!(evaluate(scope, read), second);
+    for refused in ["not a URL", "file:///tmp/x"] {
+        assert!(!crate::host_internals::reset_primary_document_location(
+            scope, doc, refused
+        ));
+    }
+    assert_eq!(evaluate(scope, read), second);
+    // a `location` the page put there stays the page's; the document moves
+    evaluate(
+        scope,
+        "Object.defineProperty(window,'location',{configurable:true,value:{href:'mine'}});'ok'",
+    );
+    assert!(crate::host_internals::reset_primary_document_location(
+        scope,
+        doc,
+        "http://third.test/"
+    ));
+    assert_eq!(
+        evaluate(scope, "location.href+'|'+document.URL"),
+        "mine|http://third.test/"
+    );
+    reset();
+}
+
+#[cfg(feature = "host-internals")]
+#[test]
 fn host_location_seed_survives_document_open() {
     tests::init_v8();
     let isolate = &mut tests::new_isolate();

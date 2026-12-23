@@ -597,6 +597,20 @@ pub fn seed_primary_document_location<'s>(
     crate::browser_env::document_stream::seed_host_location(scope, document, url)
 }
 
+/// Move the primary document to another HTTP(S) `url` after
+/// [`seed_primary_document_location`], for an embedder that runs several files in one page.
+/// `location`, the document URLs and the base URL follow, and the session history starts
+/// again with this one entry. Nodes, listeners and a `location` the guest replaced stay.
+/// Returns false, and changes nothing, for another scheme or a document that is not this
+/// context's.
+pub fn reset_primary_document_location<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    document: v8::Local<'s, v8::Object>,
+    url: &str,
+) -> bool {
+    crate::browser_env::document_stream::reset_host_location(scope, document, url)
+}
+
 /// Compose an explicitly host-owned own `readyState` descriptor with guest stream
 /// phases. Registration reads descriptors without invoking accessors. After host
 /// document replacement, reads delegate to the captured host getter again. Later

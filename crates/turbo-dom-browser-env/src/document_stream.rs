@@ -45,13 +45,34 @@ pub(super) fn seed_host_location<'s>(
     doc: v8::Local<'s, v8::Object>,
     url: &str,
 ) -> bool {
-    if scope.is_execution_terminating()
-        || doc.get_creation_context(scope) != Some(scope.get_current_context())
+    let context = scope.get_current_context();
+    if context.get_slot::<HostLocationSeeded>().is_some()
+        || !place_host_location(scope, doc, url, "seedHostLocation")
     {
         return false;
     }
+    context.set_slot(std::rc::Rc::new(HostLocationSeeded));
+    true
+}
+
+/// Move a seeded primary document to `url`, for an embedder that keeps one page for several
+/// files. The session history starts again; the nodes and the listeners stay.
+pub(super) fn reset_host_location<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    doc: v8::Local<'s, v8::Object>,
+    url: &str,
+) -> bool {
+    place_host_location(scope, doc, url, "resetHostLocation")
+}
+
+fn place_host_location<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    doc: v8::Local<'s, v8::Object>,
+    url: &str,
+    operation: &str,
+) -> bool {
     let context = scope.get_current_context();
-    if context.get_slot::<HostLocationSeeded>().is_some() {
+    if scope.is_execution_terminating() || doc.get_creation_context(scope) != Some(context) {
         return false;
     }
     let Some(name) = v8::String::new(scope, "turbo-dom.ownership.window-document") else {
@@ -85,11 +106,10 @@ pub(super) fn seed_host_location<'s>(
     let Some(value) = v8::json::parse(scope, json) else {
         return false;
     };
-    if !helper(scope, doc, "seedHostLocation", value).is_some_and(|result| result.is_true()) {
+    if !helper(scope, doc, operation, value).is_some_and(|result| result.is_true()) {
         return false;
     }
     event_handlers::initialize_document_urls(url.as_str(), url.as_str());
-    context.set_slot(std::rc::Rc::new(HostLocationSeeded));
     true
 }
 

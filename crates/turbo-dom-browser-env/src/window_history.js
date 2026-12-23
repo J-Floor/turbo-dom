@@ -22,7 +22,9 @@
   }
   // Used only while a standalone native iframe realm is being initialized.
   ns.seedFrameLocation=function(url){update(url);entries=[{url:url.href,state:null}];index=0;activeState=null;};
-  ns.seedHostLocation=function(url){const globalLocation=descriptor(g,'location');if(!globalLocation||!own(globalLocation,'value')||globalLocation.value!==location)return false;for(let i=0;i<keys.length;i++){const field=descriptor(location,keys[i]);if(!field||!own(field,'value')||!field.writable)return false;}update(url);entries=[{url:url.href,state:null}];index=0;activeState=null;return true;};
+  // The host moves a page it keeps to another address: a new session history, whatever the guest put at `location`.
+  const reset=ns.resetHostLocation=function(url){for(let i=0;i<keys.length;i++){const field=descriptor(location,keys[i]);if(!field||!own(field,'value')||!field.writable)return false;}update(url);entries=[{url:url.href,state:null}];index=0;activeState=null;return true;};
+  ns.seedHostLocation=function(url){const globalLocation=descriptor(g,'location');if(!globalLocation||!own(globalLocation,'value')||globalLocation.value!==location)return false;return reset(url);};
   function change(receiver,state,unused,url,count,push){
     check(receiver);
     if(count<2)throw new TypeErrorValue('History requires 2 arguments');
